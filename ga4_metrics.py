@@ -28,6 +28,9 @@ PROPERTY_ID = "311611973"
 
 # Sage-owned apex domains (suffix match). Anything not matching is dropped as
 # spoofed/scraped GA4 hits. Add new apexes here when Sage stands up new portals.
+# The portals should all be `synapse.org` subdomains and ad knoledge portal
+# had a help docs site https://help.adknowledgeportal.org/apd/ which we
+# won't count.
 ALLOW_HOST_PATTERN = re.compile(
     "|".join([
         r"(^|\.)synapse\.org$",
@@ -119,6 +122,62 @@ def get_yearly_active_users(
     }
 
 
+def get_monthly_active_users(
+    credentials_path: str,
+    year: int,
+    property_id: str = PROPERTY_ID,
+) -> dict:
+    """Monthly active users across Sage-owned domains for each month of a year.
+
+    Same allowlist and activeUsers metric as get_yearly_active_users, but broken
+    down by GA4's `yearMonth` dimension so each row is deduplicated *within* that
+    month. A user active in several months is counted once per month, so the sum
+    of the monthly rows exceeds the deduplicated yearly count and is not reported.
+
+    Args:
+        credentials_path: Path to GA4 service account JSON file.
+        year: Four-digit calendar year (e.g. 2024).
+        property_id: GA4 numeric property ID.
+
+    Returns:
+        Dict with the year, date range, and a `months` list of
+        {month, active_users} sorted chronologically. Months with no traffic are
+        omitted by GA4 rather than reported as zero.
+    """
+    start_date = f"{year:04d}-01-01"
+    end_date = f"{year:04d}-12-31"
+    client = get_client(credentials_path)
+    request = RunReportRequest(
+        property=f"properties/{property_id}",
+        date_ranges=[DateRange(start_date=start_date, end_date=end_date)],
+        dimensions=[Dimension(name="yearMonth")],
+        metrics=[Metric(name="activeUsers")],
+        dimension_filter=_allowed_host_filter(),
+    )
+    response = client.run_report(request)
+
+    # yearMonth comes back as YYYYMM; reformat to YYYY-MM for readability.
+    months = sorted(
+        (
+            {
+                "month": f"{row.dimension_values[0].value[:4]}-"
+                         f"{row.dimension_values[0].value[4:]}",
+                "active_users": int(row.metric_values[0].value),
+            }
+            for row in response.rows
+        ),
+        key=lambda r: r["month"],
+    )
+
+    return {
+        "property_id": property_id,
+        "year": year,
+        "start_date": start_date,
+        "end_date": end_date,
+        "months": months,
+    }
+
+
 def get_yearly_country_distribution(
     credentials_path: str,
     year: int,
@@ -140,8 +199,10 @@ def get_yearly_country_distribution(
         property_id: GA4 numeric property ID.
 
     Returns:
-        Dict with the year, date range, total n, and a `countries` list of
-        {country, active_users, pct} sorted by active_users descending.
+        Dict with the year, date range, total n, the number of distinct
+        countries (`n_countries`, excluding GA4's "(not set)" bucket for hits it
+        couldn't geolocate), and a `countries` list of {country, active_users,
+        pct} sorted by active_users descending.
     """
     start_date = f"{year:04d}-01-01"
     end_date = f"{year:04d}-12-31"
@@ -170,12 +231,16 @@ def get_yearly_country_distribution(
     for c in countries:
         c["pct"] = round(100 * c["active_users"] / total, 2) if total else 0.0
 
+    # GA4 emits "(not set)" for hits it can't geolocate; it isn't a country.
+    n_countries = sum(1 for c in countries if c["country"] != "(not set)")
+
     return {
         "property_id": property_id,
         "year": year,
         "start_date": start_date,
         "end_date": end_date,
         "n": total,
+        "n_countries": n_countries,
         "countries": countries,
     }
 
@@ -196,14 +261,24 @@ if __name__ == "__main__":
         action="store_true",
         help="Report active users broken down by country (geographic distribution)",
     )
+    parser.add_argument(
+        "--monthly",
+        action="store_true",
+        help="Report active users broken down by month (monthly active users)",
+    )
     parser.add_argument("--property-id", default=PROPERTY_ID)
     args = parser.parse_args()
-    result = get_yearly_active_users(
-        args.credentials, args.year, args.property_id
-    )
     if args.countries:
         result = get_yearly_country_distribution(
             args.credentials, args.year, args.property_id
         )
-       
+    elif args.monthly:
+        result = get_monthly_active_users(
+            args.credentials, args.year, args.property_id
+        )
+    else:
+        result = get_yearly_active_users(
+            args.credentials, args.year, args.property_id
+        )
+
     print(json.dumps(result, indent=2))
