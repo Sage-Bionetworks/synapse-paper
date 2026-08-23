@@ -25,7 +25,7 @@ with filtered_files as (
         -- NOT MARKED FOR GARBAGE COLLECTION
         STATUS != 'ARCHIVED' AND NOT IS_PREVIEW AND
         -- UPLOADED BEFORE DATE_ANCHOR
-        CREATED_ON < $DATE_ANCHOR
+        CREATED_ON <= $DATE_ANCHOR
     GROUP BY
         S3_URL, CONTENT_MD5
     ORDER BY
@@ -49,7 +49,7 @@ WITH file_details AS (
         BUCKET IS NOT NULL
         AND STATUS != 'ARCHIVED'
         AND NOT IS_PREVIEW
-        AND CREATED_ON < $DATE_ANCHOR
+        AND CREATED_ON <= $DATE_ANCHOR
     GROUP BY
         s3_url, CONTENT_MD5
 )
@@ -71,7 +71,7 @@ select
 from
     synapse_data_warehouse.synapse.userprofile_latest
 where
-    created_on < $DATE_ANCHOR;
+    created_on <= $DATE_ANCHOR;
 
 // Number of synapse accounts created per year 2012-2025
 select
@@ -152,7 +152,7 @@ with node_latest_before_date_anchor as (
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < $DATE_ANCHOR and
+        modified_on <= $DATE_ANCHOR and
         snapshot_date >= $DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
@@ -183,6 +183,143 @@ select
 from
     all_non_deleted_nodes_before_date;
 
+
+// 3.2 measurable friction of doing this right
+
+// Confirm access rquirement names
+select
+    distinct access_requirement_name
+from
+    sage.governance.data_access_submission_dashboard
+where
+    submitted_on <= $DATE_ANCHOR AND
+    access_requirement_id in (
+        9603055,
+        9605913,
+        9606644,
+        9606593,
+        9606557,
+        9606541,
+        9606508,
+        9605435,
+        9605422,
+        9605255,
+        9605240,
+        9606270,
+        9606268,
+        9606115,
+        9605543,
+        9605351,
+        9606506,
+        9606091,
+        9605444,
+        9605700
+    );
+
+// Get count of data access requests prior to the date anchor
+select
+    count(*)
+from
+    sage.governance.data_access_submission_dashboard
+where
+    submitted_on <= $DATE_ANCHOR and
+    access_requirement_id in (
+        9603055,
+        9605913,
+        9606644,
+        9606593,
+        9606557,
+        9606541,
+        9606508,
+        9605435,
+        9605422,
+        9605255,
+        9605240,
+        9606270,
+        9606268,
+        9606115,
+        9605543,
+        9605351,
+        9606506,
+        9606091,
+        9605444,
+        9605700
+    );
+
+// Get count of data access submissions reviewed prior to the date anchor
+
+select
+    submission_status,
+    count(*) as number_of_access_approvals
+from
+    sage.governance.data_access_submission_dashboard
+where
+    reviewed_on <= $DATE_ANCHOR and
+    access_requirement_id in (
+        9603055,
+        9605913,
+        9606644,
+        9606593,
+        9606557,
+        9606541,
+        9606508,
+        9605435,
+        9605422,
+        9605255,
+        9605240,
+        9606270,
+        9606268,
+        9606115,
+        9605543,
+        9605351,
+        9606506,
+        9606091,
+        9605444,
+        9605700
+    )
+group by
+    submission_status;
+
+// 4.3 Economics of reuse
+// UKB data users and volume Nov 1, 2023 - Nov 30, 2023
+
+SELECT
+    count(distinct user_id) as unique_users,
+    SUM(file_latest.content_size) / POWER(10, 12) AS size_in_tb,
+
+    -- Lower-bound estimate: $0.05 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.05 AS lower_bound_egress_cost_usd,
+
+    -- Upper-bound estimate: $0.09 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.09 AS upper_bound_egress_cost_usd
+
+FROM
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest
+    ON objectdownload_event.file_handle_id = file_latest.id
+WHERE
+    project_id = 51364943
+    AND record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
+
+// UKB data users and volume 2024
+
+select
+    count(distinct user_id) as unique_users,
+    sum(file_latest.content_size) / power(10, 12) as size_in_tb,
+    -- Lower-bound estimate: $0.05 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.05 AS lower_bound_egress_cost_usd,
+
+    -- Upper-bound estimate: $0.09 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.09 AS upper_bound_egress_cost_usd
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest
+    on objectdownload_event.file_handle_id = file_latest.id
+where
+    project_id = 51364943 and
+    record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
 -- // Metadata percentage
 -- with node_latest_before_date_anchor as (
 --     select
@@ -217,38 +354,6 @@ from
 --     END) / count(*) * 100 AS percent_annotated
 -- from
 --     all_non_deleted_nodes_before_date;
--- // 2.3 Synapse’s data governance infrastructure
--- select
---     submission_status,
---     count(*) as number_of_access_approvals
--- from
---     sage.governance.data_access_submission_dashboard
--- where
---     submitted_on < $DATE_ANCHOR and
---     access_requirement_id in (
---         9603055,
---         9605913,
---         9606644,
---         9606593,
---         9606557,
---         9606541,
---         9606508,
---         9605435,
---         9605422,
---         9605255,
---         9605240,
---         9606270,
---         9606268,
---         9606115,
---         9605543,
---         9605351,
---         9606506,
---         9606091,
---         9605444,
---         9605700
---     )
--- group by
---     submission_status;
 
 
 -- // 2.3 Synapse’s data governance infrastructure
@@ -309,47 +414,6 @@ from
 -- --     ACCESSREQUIREMENT_LATEST.ID,
 -- --     ACCESSREQUIREMENT_LATEST.NAME;
 
--- // 2.4.3 The cost of reuse: data egress
--- // UKB data users and volume Nov 1, 2023 - Nov 30, 2023
--- -- select
--- --     count(distinct user_id)
--- -- from
--- --     synapse_data_warehouse.synapse_event.objectdownload_event
--- -- where
--- --     project_id = 51364943 and
--- --     record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
-
--- -- select
--- --     sum(file_latest.content_size) / power(10, 12) as size_in_tb
--- -- from
--- --     synapse_data_warehouse.synapse_event.objectdownload_event
--- -- join
--- --     synapse_data_warehouse.synapse.file_latest
--- --     on objectdownload_event.file_handle_id = file_latest.id
--- -- where
--- --     project_id = 51364943 and
--- --     record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
-
--- // 2.4.3 The cost of reuse: data egress
--- // UKB data users and volume 2024
--- -- select
--- --     count(distinct user_id)
--- -- from
--- --     synapse_data_warehouse.synapse_event.objectdownload_event
--- -- where
--- --     project_id = 51364943 and
--- --     record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
-
--- -- select
--- --     sum(file_latest.content_size) / power(10, 12) as size_in_tb
--- -- from
--- --     synapse_data_warehouse.synapse_event.objectdownload_event
--- -- join
--- --     synapse_data_warehouse.synapse.file_latest
--- --     on objectdownload_event.file_handle_id = file_latest.id
--- -- where
--- --     project_id = 51364943 and
--- --     record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
 
 -- // Interoperability via Programmatic Access downloads
 -- select
