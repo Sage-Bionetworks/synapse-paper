@@ -143,8 +143,8 @@ WHERE
 GROUP BY
     access_event.client;
 
-// Governance as the operationalization of TRUST and CARE
-
+// 3 Governance as the operationalization of TRUST and CARE
+// 3.1 A spectrum, not a switch
 // number of is_restricted / is_controlled / is_public combinations before DATE_ANCHOR
 with node_latest_before_date_anchor as (
     select
@@ -156,7 +156,7 @@ with node_latest_before_date_anchor as (
         snapshot_date >= $DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
-        partition by id
+        partition by id, file_handle_id
         order by change_timestamp desc, snapshot_timestamp desc
     ) = 1
 ), all_non_deleted_nodes_before_date as (
@@ -173,6 +173,7 @@ with node_latest_before_date_anchor as (
 )
 select
     COUNT(*) AS total_files,
+    COUNT(DISTINCT id) as num_entities,
     SUM(CASE WHEN is_public THEN 1 ELSE 0 END) AS num_public_files,
     SUM(CASE WHEN is_public and is_controlled and not is_restricted THEN 1 ELSE 0 END) AS num_public_and_only_controlled,
     SUM(CASE WHEN is_public and is_restricted and not is_controlled THEN 1 ELSE 0 END) AS num_public_and_only_clickwrap,
@@ -183,7 +184,43 @@ select
 from
     all_non_deleted_nodes_before_date;
 
-
+// Number of open data nodes 
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on <= $DATE_ANCHOR and
+        snapshot_date >= $DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), all_non_deleted_nodes_before_date as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+SELECT
+    all_non_deleted_nodes_before_date.NODE_TYPE,
+    count(*)
+FROM
+    synapse_rds_snapshot.prod_595.data_type
+JOIN all_non_deleted_nodes_before_date ON
+    data_type.OBJECT_ID = all_non_deleted_nodes_before_date.id
+WHERE
+    data_type.DATA_TYPE = 'OPEN_DATA'
+GROUP BY
+    all_non_deleted_nodes_before_date.NODE_TYPE;
 // 3.2 measurable friction of doing this right
 
 // Confirm access rquirement names
@@ -247,7 +284,6 @@ where
     );
 
 // Get count of data access submissions reviewed prior to the date anchor
-
 select
     submission_status,
     count(*) as number_of_access_approvals
@@ -279,6 +315,78 @@ where
     )
 group by
     submission_status;
+
+// Extract rejection rate status
+SELECT
+    data_access_submission_dashboard.data_access_submission_id,
+    data_access_submission_dashboard.submission_status_reason,
+    data_access_submission_dashboard.submission_status,
+    TO_VARCHAR(research_project.idu, 'UTF-8') as IDU
+FROM
+    sage.governance.data_access_submission_dashboard
+LEFT JOIN
+    synapse_rds_snapshot.prod_595.research_project ON
+    data_access_submission_dashboard.research_project_id = research_project.id
+WHERE
+    data_access_submission_dashboard.reviewed_on <= $DATE_ANCHOR AND
+    data_access_submission_dashboard.submission_status = 'Rejected' AND
+    data_access_submission_dashboard.access_requirement_id in (
+        9603055,
+        9605913,
+        9606644,
+        9606593,
+        9606557,
+        9606541,
+        9606508,
+        9605435,
+        9605422,
+        9605255,
+        9605240,
+        9606270,
+        9606268,
+        9606115,
+        9605543,
+        9605351,
+        9606506,
+        9606091,
+        9605444,
+        9605700
+    );
+
+// delegated governance (finding how many ARs actually use this)
+SELECT
+    acl_latest.principal_id,
+    userprofile_latest.user_name,
+    data_access_submission_dashboard.*
+FROM
+    synapse_data_warehouse.synapse.acl_latest
+JOIN
+    synapse_data_warehouse.synapse.accessrequirement_latest
+    ON acl_latest.owner_id = accessrequirement_latest.id
+JOIN
+    synapse_data_warehouse.synapse.userprofile_latest
+    ON acl_latest.principal_id = userprofile_latest.id
+RIGHT JOIN
+    sage.governance.data_access_submission_dashboard
+    ON accessrequirement_latest.id = data_access_submission_dashboard.access_requirement_id
+WHERE
+    acl_latest.owner_type = 'ACCESS_REQUIREMENT'
+    AND acl_latest.principal_id NOT IN (464532, 3454756)
+    AND accessrequirement_latest.created_on <= $DATE_ANCHOR
+    AND accessrequirement_latest.name NOT ILIKE '%test%'
+    AND accessrequirement_latest.name NOT ILIKE '%demo%'
+    AND accessrequirement_latest.name NOT ILIKE '%chili crisp%'
+    AND accessrequirement_latest.id NOT IN (
+        9605981, 9606051, 9606256, 9606148
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM synapse_data_warehouse.synapse.acl_latest excluded_acl
+        WHERE excluded_acl.owner_id = accessrequirement_latest.id
+            AND excluded_acl.owner_type = 'ACCESS_REQUIREMENT'
+            AND excluded_acl.principal_id = 464532
+    ) AND
+    data_access_submission_dashboard.reviewed_on <= $DATE_ANCHOR;
 
 // 4.3 Economics of reuse
 // UKB data users and volume Nov 1, 2023 - Nov 30, 2023
