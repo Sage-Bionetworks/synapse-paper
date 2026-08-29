@@ -53,7 +53,6 @@ WITH file_details AS (
     GROUP BY
         s3_url, CONTENT_MD5
 )
-
 SELECT
     first_upload_year,
     SUM(content_size) / power(10, 15) AS pb_uploaded_this_year,
@@ -124,7 +123,7 @@ where
     association_object_type = 'FileEntity' and
     project_id IS NOT NULL;
 
-//  finding that "programmatic (API) access is the dominant mode of use" lacks its supporting percentage in every draft (see Section 4).
+// finding that "programmatic (API) access is the dominant mode of use" lacks its supporting percentage in every draft (see Section 4).
 SELECT
     access_event.client,
     count(*) as number_of_downloads
@@ -143,7 +142,7 @@ WHERE
 GROUP BY
     access_event.client;
 
-// 3 Governance as the operationalization of TRUST and CARE
+// 3. Governance as the operationalization of TRUST and CARE
 // 3.1 A spectrum, not a switch
 // number of is_restricted / is_controlled / is_public combinations before DATE_ANCHOR
 with node_latest_before_date_anchor as (
@@ -221,8 +220,8 @@ WHERE
     data_type.DATA_TYPE = 'OPEN_DATA'
 GROUP BY
     all_non_deleted_nodes_before_date.NODE_TYPE;
-// 3.2 measurable friction of doing this right
 
+// 3.2 The measurable friction of doing this right
 // Confirm access rquirement names
 select
     distinct access_requirement_name
@@ -388,47 +387,7 @@ WHERE
     ) AND
     data_access_submission_dashboard.reviewed_on <= $DATE_ANCHOR;
 
-// 4.3 Economics of reuse
-// UKB data users and volume Nov 1, 2023 - Nov 30, 2023
-
-SELECT
-    count(distinct user_id) as unique_users,
-    SUM(file_latest.content_size) / POWER(10, 12) AS size_in_tb,
-
-    -- Lower-bound estimate: $0.05 / GB
-    SUM(file_latest.content_size) / POWER(10, 9) * 0.05 AS lower_bound_egress_cost_usd,
-
-    -- Upper-bound estimate: $0.09 / GB
-    SUM(file_latest.content_size) / POWER(10, 9) * 0.09 AS upper_bound_egress_cost_usd
-
-FROM
-    synapse_data_warehouse.synapse_event.objectdownload_event
-LEFT JOIN
-    synapse_data_warehouse.synapse.file_latest
-    ON objectdownload_event.file_handle_id = file_latest.id
-WHERE
-    project_id = 51364943
-    AND record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
-
-// UKB data users and volume 2024
-
-select
-    count(distinct user_id) as unique_users,
-    sum(file_latest.content_size) / power(10, 12) as size_in_tb,
-    -- Lower-bound estimate: $0.05 / GB
-    SUM(file_latest.content_size) / POWER(10, 9) * 0.05 AS lower_bound_egress_cost_usd,
-
-    -- Upper-bound estimate: $0.09 / GB
-    SUM(file_latest.content_size) / POWER(10, 9) * 0.09 AS upper_bound_egress_cost_usd
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-LEFT JOIN
-    synapse_data_warehouse.synapse.file_latest
-    on objectdownload_event.file_handle_id = file_latest.id
-where
-    project_id = 51364943 and
-    record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
-
+// 4. FAIR in practice… and its hidden labor
 // 4.2 The metadata gap, and why it matters most
 SET PORTAL_DATE_ANCHOR = DATE('2026-06-01');
 // Metadata percentage
@@ -1195,6 +1154,47 @@ where
     project_id in (
         64892175
     );
+
+// 4.3 Economics of reuse
+// UKB data users and volume Nov 1, 2023 - Nov 30, 2023
+
+SELECT
+    count(distinct user_id) as unique_users,
+    SUM(file_latest.content_size) / POWER(10, 12) AS size_in_tb,
+
+    -- Lower-bound estimate: $0.05 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.05 AS lower_bound_egress_cost_usd,
+
+    -- Upper-bound estimate: $0.09 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.09 AS upper_bound_egress_cost_usd
+
+FROM
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest
+    ON objectdownload_event.file_handle_id = file_latest.id
+WHERE
+    project_id = 51364943
+    AND record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
+
+// UKB data users and volume 2024
+
+select
+    count(distinct user_id) as unique_users,
+    sum(file_latest.content_size) / power(10, 12) as size_in_tb,
+    -- Lower-bound estimate: $0.05 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.05 AS lower_bound_egress_cost_usd,
+
+    -- Upper-bound estimate: $0.09 / GB
+    SUM(file_latest.content_size) / POWER(10, 9) * 0.09 AS upper_bound_egress_cost_usd
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest
+    on objectdownload_event.file_handle_id = file_latest.id
+where
+    project_id = 51364943 and
+    record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
 
 // 5. Community as the engine of sustainability
 select
