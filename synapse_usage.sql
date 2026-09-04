@@ -1,3 +1,4 @@
+
 -- Synapse data warehouse analysis queries
 -- Co-authored with CoCo
 // ABSTRACT & INTRODUCTION
@@ -66,25 +67,33 @@ ORDER BY
 
 // Total users created by date anchor
 select
-    count(*) as number_of_users
+    count(distinct id) as number_of_users
 from
-    synapse_data_warehouse.synapse.userprofile_latest
+    synapse_data_warehouse.synapse_raw.userprofilesnapshot
 where
     created_on <= $DATE_ANCHOR;
 
 // Number of synapse accounts created per year 2012-2025
+WITH dedup_users AS (
+    SELECT
+        DISTINCT id, created_on
+    FROM
+        synapse_data_warehouse.synapse_raw.userprofilesnapshot
+    WHERE
+        YEAR(created_on) <= $YEAR_ANCHOR
+)
 select
     YEAR(created_on) as created_on_yr,
     count(*) as number_of_users_created_accounts
 from
-    synapse_data_warehouse.synapse.userprofile_latest
+    dedup_users
 where
     created_on is not null and
-    created_on_yr <= $YEAR_ANCHOR
+    YEAR(created_on) <= $YEAR_ANCHOR
 group by
-    created_on_yr
+    YEAR(created_on)
 order by
-    created_on_yr;
+    YEAR(created_on);
 
 // In 2025, among the registered Synapse users, there were 23,982 users that downloaded at least one file on Synapse
 WITH users_with_activity (user_id) AS (
@@ -112,7 +121,7 @@ FROM
 // Only include file entity downloads
 select
     count(*) as number_of_downloads,
-    count(distinct file_handle_id) as number_of_files,
+    count(distinct association_object_id) as number_of_file_entities,
     count(distinct user_id) as number_of_unique_users,
     number_of_downloads/365 as avg_downloads_per_day
 from
@@ -155,7 +164,7 @@ with node_latest_before_date_anchor as (
         snapshot_date >= $DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
-        partition by id, file_handle_id
+        partition by id
         order by change_timestamp desc, snapshot_timestamp desc
     ) = 1
 ), all_non_deleted_nodes_before_date as (
@@ -194,7 +203,7 @@ with node_latest_before_date_anchor as (
         snapshot_date >= $DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
-        partition by id, file_handle_id
+        partition by id
         order by change_timestamp desc, snapshot_timestamp desc
     ) = 1
 ), all_non_deleted_nodes_before_date as (
@@ -401,7 +410,7 @@ with node_latest_before_date_anchor as (
         snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
-        partition by id, file_handle_id
+        partition by id
         order by change_timestamp desc, snapshot_timestamp desc
     ) = 1
 ), all_non_deleted_nodes_before_date as (
@@ -429,6 +438,8 @@ from
 
 // Table 4: storage volume before date anchor
 // ADTR
+
+// Data volume
 with node_latest_before_date_anchor as (
     select
         *
@@ -462,7 +473,7 @@ with node_latest_before_date_anchor as (
         max(file_latest.content_size) AS MAX_FILE_SIZE,
     FROM
         SYNAPSE_DATA_WAREHOUSE.SYNAPSE.FILE_LATEST
-    join
+    RIGHT JOIN
         project_latest
         on file_latest.id = project_latest.file_handle_id
     GROUP BY
@@ -470,22 +481,63 @@ with node_latest_before_date_anchor as (
 )
 select
     sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb,
-    (
-        SELECT
-            100.0 * SUM(
-                CASE
-                    WHEN project_latest.annotations:annotations != {} AND is_public
-                    THEN 1
-                    ELSE 0
-                END
-            )
-            / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-        FROM project_latest
-    ) as percent_annotated,
-    count_if(is_public) as public_count
+    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb
 from
     file_stats;
+
+// unique data downloaders 1/1/2022 - date_anchor
+select
+    count(distinct user_id),
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+where
+    association_object_id is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR and
+    project_id = 2580853;
+
+// percent annotated and public entity count
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    WHERE
+        project_id = 2580853 and
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+select
+    (100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
 
 // NF-OSI
 with get_view_in_time as (
