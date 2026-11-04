@@ -1483,10 +1483,10 @@ select
     count(distinct user_id) as unique_users,
     sum(file_latest.content_size) / power(10, 12) as size_in_tb,
     -- Lower-bound estimate: $0.05 / GB
-    SUM(file_latest.content_size) / POWER(10, 9) * 0.05 AS lower_bound_egress_cost_usd,
+    SUM(file_latest.content_size) / POWER(2, 30) * 0.05 AS lower_bound_egress_cost_usd,
 
     -- Upper-bound estimate: $0.09 / GB
-    SUM(file_latest.content_size) / POWER(10, 9) * 0.09 AS upper_bound_egress_cost_usd
+    SUM(file_latest.content_size) / POWER(2, 30) * 0.09 AS upper_bound_egress_cost_usd
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
 LEFT JOIN
