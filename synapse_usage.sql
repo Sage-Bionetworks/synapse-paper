@@ -71,7 +71,7 @@ select
 from
     synapse_data_warehouse.synapse_raw.userprofilesnapshot
 where
-    created_on <= $DATE_ANCHOR;
+    YEAR(created_on) <= $YEAR_ANCHOR;
 
 // Number of synapse accounts created per year 2012-2025
 WITH dedup_users AS (
@@ -233,12 +233,11 @@ GROUP BY
 // 3.2 The measurable friction of doing this right
 // Confirm access rquirement names
 select
-    distinct access_requirement_name
+    distinct id, name
 from
-    sage.governance.data_access_submission_dashboard
+    synapse_data_warehouse.synapse.accessrequirement_latest
 where
-    submitted_on <= $DATE_ANCHOR AND
-    access_requirement_id in (
+    id in (
         9603055,
         9605913,
         9606644,
@@ -255,7 +254,7 @@ where
         9606115,
         9605543,
         9605351,
-        9606506,
+        // 9606506,
         9606091,
         9605444,
         9605700
@@ -285,44 +284,34 @@ where
         9606115,
         9605543,
         9605351,
-        9606506,
+        -- 9606506,
         9606091,
         9605444,
         9605700
     );
 
 // Get count of data access submissions reviewed prior to the date anchor
-select
-    submission_status,
-    count(*) as number_of_access_approvals
-from
-    sage.governance.data_access_submission_dashboard
-where
-    reviewed_on <= $DATE_ANCHOR and
-    access_requirement_id in (
-        9603055,
-        9605913,
-        9606644,
-        9606593,
-        9606557,
-        9606541,
-        9606508,
-        9605435,
-        9605422,
-        9605255,
-        9605240,
-        9606270,
-        9606268,
-        9606115,
-        9605543,
-        9605351,
-        9606506,
-        9606091,
-        9605444,
-        9605700
-    )
-group by
-    submission_status;
+WITH t AS (
+  SELECT SUM(received_count)  AS received,
+         SUM(approved_count)  AS approved,
+         SUM(rejected_count)  AS rejected,
+         SUM(cancelled_count) AS cancelled
+  FROM synapse_data_warehouse.synapse_aggregate.DATA_ACCESS_SUBMISSION_AGGREGATE
+  WHERE agg_period = 'DAILY'
+    AND agg_period_start <= $DATE_ANCHOR
+    AND agg_access_requirement_id IN (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+        9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351, -- 9606506,
+        9606091, 9605444, 9605700)
+)
+SELECT received, approved, rejected, cancelled,
+       received - approved - rejected - cancelled AS pending,
+       ROUND(100 * approved  / NULLIF(received, 0), 1) AS pct_approved,
+       ROUND(100 * rejected  / NULLIF(received, 0), 1) AS pct_rejected,
+       ROUND(100 * cancelled / NULLIF(received, 0), 1) AS pct_cancelled,
+       ROUND(100 * (received - approved - rejected - cancelled) / NULLIF(received, 0), 1) AS pct_pending
+FROM t;
+
 
 // Extract rejection rate status
 SELECT
@@ -355,7 +344,7 @@ WHERE
         9606115,
         9605543,
         9605351,
-        9606506,
+        -- 9606506,
         9606091,
         9605444,
         9605700
@@ -395,6 +384,27 @@ WHERE
             AND excluded_acl.principal_id = 464532
     ) AND
     data_access_submission_dashboard.reviewed_on <= $DATE_ANCHOR;
+
+
+SELECT
+    COALESCE(TO_VARCHAR(agg_access_requirement_id), 'TOTAL') AS access_requirement_id,
+    SUM(received_count)  AS received,
+    SUM(approved_count)  AS approved,
+    SUM(rejected_count)  AS rejected,
+    SUM(cancelled_count) AS cancelled,
+    ROUND(SUM(approved_count) / NULLIF(SUM(rejected_count), 0), 1) AS approvals_per_rejection
+FROM synapse_data_warehouse.synapse_aggregate.DATA_ACCESS_SUBMISSION_AGGREGATE
+WHERE agg_period = 'DAILY'
+  AND agg_period_start <= $DATE_ANCHOR
+  AND agg_access_requirement_id IN (
+      9606180,  -- ALS FTD Single Nuclei Sequencing
+      9606310,  -- Methuselah KYC
+      9606433,  -- A4 LEARN - Production Managed AR
+      9606621,  -- HABS Managed AR
+      9606645   -- GENIE Access Requirement_external link
+  )
+GROUP BY ROLLUP (agg_access_requirement_id)
+ORDER BY GROUPING(agg_access_requirement_id), agg_access_requirement_id;
 
 // 4. FAIR in practice… and its hidden labor
 // 4.2 The metadata gap, and why it matters most
