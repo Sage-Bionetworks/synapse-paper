@@ -406,6 +406,69 @@ WHERE agg_period = 'DAILY'
 GROUP BY ROLLUP (agg_access_requirement_id)
 ORDER BY GROUPING(agg_access_requirement_id), agg_access_requirement_id;
 
+// Projects that have AR's associated to them
+WITH ars_with_subject AS (
+    SELECT
+        ar.id,
+        ar.name,
+        subject.value:id::STRING AS subject_id
+    FROM synapse_data_warehouse.synapse.accessrequirement_latest AS ar,
+    LATERAL FLATTEN(INPUT => ar.subjects_ids) AS subject
+    WHERE
+        ar.id IN (
+            9606180,  -- ALS FTD Single Nuclei Sequencing
+            9606310,  -- Methuselah KYC
+            9606433,  -- A4 LEARN - Production Managed AR
+            9606621,  -- HABS Managed AR
+            9606645   -- GENIE Access Requirement_external link
+        )
+)
+SELECT
+    ars_with_subject.id as ar_id,
+    ars_with_subject.name as ar_name,
+    ars_with_subject.subject_id as entity_id,
+    node_latest.name as entity_name,
+    node_latest.node_type as entity_type,
+    node_latest.project_id as entity_project_id,
+FROM
+    ars_with_subject
+JOIN
+    synapse_data_warehouse.synapse.node_latest
+    ON REGEXP_REPLACE(ars_with_subject.subject_id, '^syn', '') = node_latest.id
+ORDER BY
+    ar_name DESC;
+
+WITH changes AS (                  -- one row per person per approved change
+    SELECT c.data_access_submission_id,
+           c.accessor_id,
+           c.accessor_change_type,
+           c.access_requirement_id,
+           c.access_requirement_version,
+           c.change_established_on,
+           c.access_expires_on,
+           s.created_by,                       -- the requester
+           s.submission_type
+    FROM synapse_data_warehouse.synapse_event.ACCESSOR_CHANGE_EVENT c
+    JOIN synapse_data_warehouse.synapse_event.DATA_ACCESS_SUBMISSION_EVENT s
+      USING (data_access_submission_id)
+    WHERE s.submission_type IN ('Annual Renewal', 'Update')
+      AND c.change_established_on < DATEADD(day, 1, $DATE_ANCHOR::DATE) -- when the submission was approved
+),
+per_request AS (
+    SELECT data_access_submission_id, created_by, COUNT(DISTINCT accessor_id) AS n_people
+    FROM changes GROUP BY 1, 2
+),
+per_requester AS (
+    SELECT created_by, MAX(n_people) AS max_people
+    FROM per_request GROUP BY 1
+)
+SELECT
+    (SELECT COUNT(*) FROM per_request)                  AS approved_requests,
+    (SELECT COUNT(*) FROM per_requester)                AS requesters,
+    COUNT(DISTINCT accessor_id)                         AS people_covered,
+    COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
+FROM changes;
+
 // 4. FAIR in practice… and its hidden labor
 // 4.2 The metadata gap, and why it matters most
 SET PORTAL_DATE_ANCHOR = DATE('2026-06-01');
@@ -422,6 +485,7 @@ with node_latest_before_date_anchor as (
     qualify row_number() over (
         partition by id
         order by change_timestamp desc, snapshot_timestamp desc
+
     ) = 1
 ), all_non_deleted_nodes_before_date as (
     select
