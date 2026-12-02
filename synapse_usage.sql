@@ -312,7 +312,6 @@ SELECT received, approved, rejected, cancelled,
        ROUND(100 * (received - approved - rejected - cancelled) / NULLIF(received, 0), 1) AS pct_pending
 FROM t;
 
-
 // Extract rejection rate status
 SELECT
     data_access_submission_dashboard.data_access_submission_id,
@@ -350,42 +349,88 @@ WHERE
         9605700
     );
 
-// delegated governance (finding how many ARs actually use this)
+// delegated governance (and determinng how many production ARs there are)
+// Projects that have AR's associated to them
+WITH delegated_ars AS (
+    SELECT
+        DISTINCT accessrequirement_latest.id,
+            accessrequirement_latest.name,
+            COALESCE(userprofile_latest.user_name, team_latest.name) AS user_or_team_name,
+            accessrequirement_latest.created_on,
+            accessrequirement_latest.subjects_ids
+    FROM
+        synapse_data_warehouse.synapse.acl_latest
+    JOIN
+        synapse_data_warehouse.synapse.accessrequirement_latest
+        ON acl_latest.owner_id = accessrequirement_latest.id
+    LEFT JOIN
+        synapse_data_warehouse.synapse.userprofile_latest ON
+        acl_latest.principal_id = userprofile_latest.id
+    LEFT JOIN
+        synapse_data_warehouse.synapse.team_latest ON
+        acl_latest.principal_id = team_latest.id
+    WHERE
+        acl_latest.owner_type = 'ACCESS_REQUIREMENT'
+        AND ARRAY_CONTAINS('REVIEW_SUBMISSIONS'::VARIANT, acl_latest.access_type)
+        AND acl_latest.principal_id NOT IN (464532, 3454756)
+        AND accessrequirement_latest.name NOT ILIKE '%test%'
+        AND accessrequirement_latest.name NOT ILIKE '%demo%'
+        AND accessrequirement_latest.name NOT ILIKE '%chili crisp%'
+        AND accessrequirement_latest.id NOT IN (
+            9605981, -- File-Specific AR
+            9606051, -- Controlled-Access Star Map
+            9606256, -- Controlled requirement for reg training
+            9606148, -- Sample Managed Access Requirement
+            9605226, -- NPH Biopsy Project Mock-up
+            9606741, -- HABS Managed AR v.2 - Canceled
+            9606402, -- AR Bypass for Team Jo
+            9606422, -- A4 LEARN - Pilot Managed AR
+            9605991, -- Schematics
+            9606630, -- Non Team Lupus Skin
+            9606899, -- CLASSIC - Breast Cancer Study (this is a Test)
+            9606856, -- 9606856
+            9605659, -- MTB Construct Validation
+            9605659, -- Schematics
+            9606912, -- CLASSIC_NCSU-ADRD
+            9606285 -- Gamma Folder Managed AR
+        )
+), flatten_ars_with_entities AS (
+    SELECT
+        delegated_ars.id AS access_requirement_id,
+        delegated_ars.name AS access_requirement_name,
+        delegated_ars.user_or_team_name AS delegated_governance_user_or_team_name,
+        delegated_ars.created_on AS access_requirement_created_on,
+        subject.value:id::STRING AS entity_id,
+        node_latest.name AS entity_name,
+        node_latest.node_type AS entity_type,
+        node_latest.project_id as entity_project_id,
+        -- IFF(challenge.id IS NOT NULL, TRUE, FALSE) AS is_challenge_project
+    FROM
+        delegated_ars,
+        LATERAL FLATTEN(INPUT => delegated_ars.subjects_ids) AS subject
+    JOIN
+        synapse_data_warehouse.synapse.node_latest
+        ON REGEXP_REPLACE(entity_id, '^syn', '') = node_latest.id
+    WHERE
+        access_requirement_created_on < $DATE_ANCHOR
+)
 SELECT
-    acl_latest.principal_id,
-    userprofile_latest.user_name,
-    data_access_submission_dashboard.*
+    flatten_ars_with_entities.*,
+    node_latest.name as entity_project_name,
+    challenge.id as challenge_id,
 FROM
-    synapse_data_warehouse.synapse.acl_latest
-JOIN
-    synapse_data_warehouse.synapse.accessrequirement_latest
-    ON acl_latest.owner_id = accessrequirement_latest.id
-JOIN
-    synapse_data_warehouse.synapse.userprofile_latest
-    ON acl_latest.principal_id = userprofile_latest.id
-RIGHT JOIN
-    sage.governance.data_access_submission_dashboard
-    ON accessrequirement_latest.id = data_access_submission_dashboard.access_requirement_id
-WHERE
-    acl_latest.owner_type = 'ACCESS_REQUIREMENT'
-    AND acl_latest.principal_id NOT IN (464532, 3454756)
-    AND accessrequirement_latest.created_on <= $DATE_ANCHOR
-    AND accessrequirement_latest.name NOT ILIKE '%test%'
-    AND accessrequirement_latest.name NOT ILIKE '%demo%'
-    AND accessrequirement_latest.name NOT ILIKE '%chili crisp%'
-    AND accessrequirement_latest.id NOT IN (
-        9605981, 9606051, 9606256, 9606148
-    )
-    AND NOT EXISTS (
-        SELECT 1
-        FROM synapse_data_warehouse.synapse.acl_latest excluded_acl
-        WHERE excluded_acl.owner_id = accessrequirement_latest.id
-            AND excluded_acl.owner_type = 'ACCESS_REQUIREMENT'
-            AND excluded_acl.principal_id = 464532
-    ) AND
-    data_access_submission_dashboard.reviewed_on <= $DATE_ANCHOR;
+    flatten_ars_with_entities
+LEFT JOIN
+    synapse_data_warehouse.rds_raw.challenge ON
+    flatten_ars_with_entities.entity_project_id = challenge.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.node_latest ON
+    flatten_ars_with_entities.entity_project_id = node_latest.id
+ORDER BY
+    access_requirement_id ASC;
 
 
+// delegated governance statistics
 SELECT
     COALESCE(TO_VARCHAR(agg_access_requirement_id), 'TOTAL') AS access_requirement_id,
     SUM(received_count)  AS received,
@@ -395,49 +440,23 @@ SELECT
     ROUND(SUM(approved_count) / NULLIF(SUM(rejected_count), 0), 1) AS approvals_per_rejection
 FROM synapse_data_warehouse.synapse_aggregate.DATA_ACCESS_SUBMISSION_AGGREGATE
 WHERE agg_period = 'DAILY'
-  AND agg_period_start <= $DATE_ANCHOR
-  AND agg_access_requirement_id IN (
-      9606180,  -- ALS FTD Single Nuclei Sequencing
-      9606310,  -- Methuselah KYC
-      9606433,  -- A4 LEARN - Production Managed AR
-      9606621,  -- HABS Managed AR
-      9606645   -- GENIE Access Requirement_external link
-  )
-GROUP BY ROLLUP (agg_access_requirement_id)
-ORDER BY GROUPING(agg_access_requirement_id), agg_access_requirement_id;
+    AND agg_period_start <= $DATE_ANCHOR
+    AND agg_access_requirement_id IN (
+        9604916,  -- AstraZeneca AR
+        9606040,  -- DiaTrend - Advanced Diabetes Technology
+        9606090,  -- PU.1 Data Use Statement
+        9606180,  -- ALS FTD Single Nuclei Sequencing
+        9606310,  -- Methuselah KYC
+        9606412,  -- high dimensional immunophenotyping
+        9606433,  -- A4 LEARN - Production Managed AR
+        9606614,  -- NF Cutaneous Neurofibroma Data Resource
+        9606621,  -- HABS Managed AR
+        9606645   -- GENIE Access Requirement_external link
+    )
+    GROUP BY ROLLUP (agg_access_requirement_id)
+    ORDER BY GROUPING(agg_access_requirement_id), agg_access_requirement_id;
 
-// Projects that have AR's associated to them
-WITH ars_with_subject AS (
-    SELECT
-        ar.id,
-        ar.name,
-        subject.value:id::STRING AS subject_id
-    FROM synapse_data_warehouse.synapse.accessrequirement_latest AS ar,
-    LATERAL FLATTEN(INPUT => ar.subjects_ids) AS subject
-    WHERE
-        ar.id IN (
-            9606180,  -- ALS FTD Single Nuclei Sequencing
-            9606310,  -- Methuselah KYC
-            9606433,  -- A4 LEARN - Production Managed AR
-            9606621,  -- HABS Managed AR
-            9606645   -- GENIE Access Requirement_external link
-        )
-)
-SELECT
-    ars_with_subject.id as ar_id,
-    ars_with_subject.name as ar_name,
-    ars_with_subject.subject_id as entity_id,
-    node_latest.name as entity_name,
-    node_latest.node_type as entity_type,
-    node_latest.project_id as entity_project_id,
-FROM
-    ars_with_subject
-JOIN
-    synapse_data_warehouse.synapse.node_latest
-    ON REGEXP_REPLACE(ars_with_subject.subject_id, '^syn', '') = node_latest.id
-ORDER BY
-    ar_name DESC;
-
+// Annual rewnewals and updates + users
 WITH changes AS (                  -- one row per person per approved change
     SELECT c.data_access_submission_id,
            c.accessor_id,
