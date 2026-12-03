@@ -223,7 +223,8 @@ SELECT
     count(*)
 FROM
     synapse_rds_snapshot.prod_595.data_type
-JOIN all_non_deleted_nodes_before_date ON
+JOIN
+    all_non_deleted_nodes_before_date ON
     data_type.OBJECT_ID = all_non_deleted_nodes_before_date.id
 WHERE
     data_type.DATA_TYPE = 'OPEN_DATA'
@@ -1590,17 +1591,168 @@ where
     record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
 
 // 5. Community as the engine of sustainability
+
+// Challenges
 select
     challenge.id,
     node_latest.name,
     node_latest.id as project_id,
     node_latest.created_by as project_created_by,
     node_latest.created_on as project_created_on,
-    node_latest.is_public
+    node_latest.is_public,
+    challenge.team_id as challenge_team_id,
+    count(distinct teammember_latest.member_id) as challenge_team_member_count
 from
-    synapse_rds_snapshot.prod_595.challenge
+    synapse_data_warehouse.rds_raw.challenge
 LEFT JOIN
     synapse_data_warehouse.synapse.node_latest on
     challenge.project_id = node_latest.id
+-- LEFT JOIN
+--     synapse_data_warehouse.rds_raw.challenge_team on
+--     challenge.id = challenge_team.challenge_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.teammember_latest on
+    challenge.team_id = teammember_latest.team_id
+WHERE
+    node_latest.created_on < $DATE_ANCHOR and
+    node_latest.project_id not in (
+        3240921,  -- Challenge Widget Testing
+        22106184, -- workflow-test-data
+        12972533, -- new project with no wiki
+        53638793, -- Synapse Forms Trial Project
+        26004216, -- Adam's Cool Project
+        36261451, -- SynapseTest
+        58896701, -- Sample Writeup
+        51565244, -- GenUI Demo Project
+        46941974, -- shiny-icarus-test
+        23567475, -- Nick's Test Project
+        7437341,  -- P-CHALLENGE-SMOKE-TEST
+        64598014, -- my new challenge project
+        22862936, -- robert-foo
+        4958045,  -- psmokeChallengeProject1
+        65460713, -- hello_world_v0
+        25005636, -- demo-challenge
+        52941681, -- Challenge Portal Wiki Template
+        18058986, -- DREAM Challenge Wiki Template 2.0
+        51317219, -- DPE-testing
+        12061595, -- Learn to Use Challenges
+        4990358,  -- Dark side of the moon
+        2775243,  -- A Fancy Project - Foo Bar
+        61807396, -- Dream Challenge-dgu_aibio
+        50559332, -- Raghava_TB
+        25920979, -- synapse-cavatica
+        5644795,  -- Digital Mammography Dry Run
+        50559333, -- Raghava_Heart
+        6044646,  -- DRY RUN DREAM11 - ENCODE-DREAM in vivo Transcription Factor Binding Site Prediction Challenge
+        49398467, -- NLP-DREAM-PROV
+        51498253, -- GenUI Project
+        61833575, -- BraTS 2024 - SPARK_Himalaya
+        68328091, -- Brats2025 - Task1 - XCS
+        52247952, -- BraTS2023_SPARK_GBEWAA
+        7124090,  -- KimsChallenge
+        61985619, -- MIDI-B 2024 - IBIS
+        61682977, -- PEGS - The312
+        62660079, -- MIDI-B 2024 ESI
+        61987594, -- LISA 2024 - wooks
+        36479617, -- Preterm Birth Prediction- Vaginal Microbiome MSB
+        36697515, -- Critical Assessment of Functional Annotation 5
+        3851543,  -- Biodalliance integration
+        21990734, -- IBM Orchestrator
+        53708126,  -- Brain TumorS (BraTS) Challenges
+        18077826  -- Grand Challenges
+    ) and
+    node_latest.name not ilike '%test%'
+GROUP BY
+    1,2,3,4,5,6,7
+    HAVING (count(distinct teammember_latest.member_id) > 2 OR node_latest.is_public);
+
+
+// use this view to pull synapse specific challenges and query for usage
+// count of sage specific challenge project(s) before the date anchor
+with sage_challenge_projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        synapse_data_warehouse.synapse.node_latest,
+        lateral flatten(input => node_latest.scope_ids) scopes
+    where
+        node_latest.id = 78862759
+)
+SELECT
+    distinct sage_challenge_projects.project_id
+FROM
+    sage_challenge_projects
+JOIN
+    synapse_data_warehouse.synapse.node_latest
+    on sage_challenge_projects.project_id = node_latest.id
 WHERE
     node_latest.created_on < $DATE_ANCHOR;
+
+// participants, scored, threads
+SET CHALLENGE_DATE_ANCHOR = DATE('2026-12-01');
+
+WITH projects AS (
+    SELECT DISTINCT CAST(s.value AS INTEGER) AS project_id
+    FROM synapse_data_warehouse.synapse.node_latest AS n,
+         LATERAL FLATTEN(INPUT => n.scope_ids) AS s
+    WHERE n.id = 78862759
+),
+p AS (
+    SELECT pr.project_id
+    FROM projects AS pr
+    JOIN synapse_data_warehouse.synapse.node_latest AS n
+        ON n.id = pr.project_id
+    WHERE n.created_on < $DATE_ANCHOR
+),
+participants AS (
+    SELECT
+        c.project_id,
+        COUNT(DISTINCT gm.member_id) AS n
+    FROM synapse_data_warehouse.rds_landing.challenge AS c
+    JOIN synapse_data_warehouse.rds_landing.group_members AS gm
+        ON gm.group_id = c.team_id
+        AND gm.snapshot_date = c.snapshot_date
+    WHERE c.snapshot_date = $CHALLENGE_DATE_ANCHOR
+    GROUP BY c.project_id
+),
+subs AS (
+    SELECT
+        e.content_source AS project_id,
+        COUNT(DISTINCT es.id) AS n
+    FROM synapse_data_warehouse.rds_landing.evaluation AS e
+    JOIN synapse_data_warehouse.rds_landing.evaluation_submission AS es
+        ON es.evaluation_id = e.id
+        AND es.snapshot_date = e.snapshot_date
+    JOIN synapse_data_warehouse.rds_landing.evaluation_submission_status AS ss
+        ON ss.id = es.id
+        AND ss.snapshot_date = es.snapshot_date
+    WHERE e.snapshot_date = $CHALLENGE_DATE_ANCHOR
+        AND ss.status = 2  -- SCORED
+        AND TO_TIMESTAMP_NTZ(es.created_on, 3) < $DATE_ANCHOR
+    GROUP BY e.content_source
+),
+threads AS (
+    SELECT
+        f.object_id AS project_id,
+        COUNT(DISTINCT t.id) AS n
+    FROM synapse_data_warehouse.rds_landing.forum AS f
+    JOIN synapse_data_warehouse.rds_landing.discussion_thread AS t
+        ON t.forum_id = f.id
+        AND t.snapshot_date = f.snapshot_date
+    WHERE f.snapshot_date = $CHALLENGE_DATE_ANCHOR
+        AND NOT t.is_deleted
+        AND t.created_on < $DATE_ANCHOR
+    GROUP BY f.object_id
+)
+SELECT
+    COUNT(*) AS n_projects,
+    COUNT(pa.n) AS n_with_participant_team,
+    ROUND(AVG(pa.n)) AS avg_participants,
+    MEDIAN(pa.n) AS median_participants,
+    MAX(pa.n) AS max_participants,
+    SUM(su.n) AS scored_submissions,
+    SUM(th.n) AS threads
+FROM p
+LEFT JOIN participants AS pa ON pa.project_id = p.project_id
+LEFT JOIN subs AS su ON su.project_id = p.project_id
+LEFT JOIN threads AS th ON th.project_id = p.project_id;
