@@ -574,18 +574,22 @@ with node_latest_before_date_anchor as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
 // unique data downloaders 1/1/2022 - date_anchor
 select
     count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 15), 2) as size_in_pb,
     min(record_date),
     max(record_date)
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     association_object_type = 'FileEntity' and
@@ -620,7 +624,7 @@ with node_latest_before_date_anchor as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -628,12 +632,13 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
 
 // NF-OSI
+// data volume
 with get_view_in_time as (
     // Get the view of the project as of a certain date.
     select
@@ -692,8 +697,8 @@ with get_view_in_time as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
@@ -743,7 +748,7 @@ with get_view_in_time as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -751,7 +756,7 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
@@ -776,6 +781,7 @@ with get_view_in_time as (
 )
 select
     count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_pb,
     min(record_date),
     max(record_date)
 from
@@ -783,6 +789,9 @@ from
 join
     nf_projects on
     nf_projects.project_id = objectdownload_event.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     -- association_object_type is not null and
@@ -848,8 +857,8 @@ with get_view_in_time as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
@@ -899,7 +908,7 @@ with get_view_in_time as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -907,7 +916,7 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
@@ -933,6 +942,7 @@ with get_view_in_time as (
 )
 select
     count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
     min(record_date),
     max(record_date)
 from
@@ -940,6 +950,9 @@ from
 join
     projects on
     projects.project_id = objectdownload_event.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     -- association_object_type is not null and
@@ -947,6 +960,7 @@ where
     record_date < $PORTAL_DATE_ANCHOR;
 
 // dHealth
+// data volume
 with get_view_in_time as (
     // Get the view of the project as of a certain date.
     select
@@ -1005,8 +1019,8 @@ with get_view_in_time as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 9) as size_in_gb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9) AS public_size_gb
+    ROUND(sum(max_file_size) / power(10, 9), 2) as size_in_gb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9), 2) AS public_size_gb
 from
     file_stats;
 
@@ -1056,7 +1070,7 @@ with get_view_in_time as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -1064,7 +1078,7 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
@@ -1089,6 +1103,7 @@ with get_view_in_time as (
 )
 select
     count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
     min(record_date),
     max(record_date)
 from
@@ -1096,6 +1111,9 @@ from
 join
     projects on
     projects.project_id = objectdownload_event.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     -- association_object_type is not null and
@@ -1103,6 +1121,7 @@ where
     record_date < $PORTAL_DATE_ANCHOR;
 
 // ARK
+// data volume
 with node_latest_before_date_anchor as (
     select
         *
@@ -1145,8 +1164,8 @@ with node_latest_before_date_anchor as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
@@ -1180,7 +1199,7 @@ with node_latest_before_date_anchor as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -1188,7 +1207,7 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
@@ -1197,10 +1216,14 @@ FROM
 select
     count(distinct user_id) as number_of_unique_users,
     count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
     min(record_date),
     max(record_date)
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     association_object_type = 'FileEntity' and
@@ -1210,6 +1233,7 @@ where
     );
 
 // Project GENIE
+// data volume
 with node_latest_before_date_anchor as (
     select
         *
@@ -1253,8 +1277,8 @@ with node_latest_before_date_anchor as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 9) as size_in_gb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9) AS public_size_gb
+    ROUND(sum(max_file_size) / power(10, 9), 2) as size_in_gb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9), 2) AS public_size_gb
 from
     file_stats;
 
@@ -1289,7 +1313,7 @@ with node_latest_before_date_anchor as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -1297,7 +1321,7 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
@@ -1306,10 +1330,14 @@ FROM
 select
     count(distinct user_id) as number_of_unique_users,
     count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
     min(record_date),
     max(record_date)
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     association_object_type = 'FileEntity' and
@@ -1320,6 +1348,7 @@ where
     );
 
 // ELITE
+// data volume
 with node_latest_before_date_anchor as (
     select
         *
@@ -1367,8 +1396,8 @@ with node_latest_before_date_anchor as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
@@ -1407,7 +1436,7 @@ with node_latest_before_date_anchor as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -1415,7 +1444,7 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
@@ -1424,10 +1453,14 @@ FROM
 select
     count(distinct user_id) as number_of_unique_users,
     count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
     min(record_date),
     max(record_date)
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     association_object_type = 'FileEntity' and
@@ -1442,7 +1475,7 @@ where
     );
 
 // ALS knowledge portal
-
+// data volume
 with node_latest_before_date_anchor as (
     select
         *
@@ -1485,8 +1518,8 @@ with node_latest_before_date_anchor as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
@@ -1520,7 +1553,7 @@ with node_latest_before_date_anchor as (
         )
 )
 select
-    (100.0 * SUM(
+    ROUND((100.0 * SUM(
         CASE
             WHEN project_latest.annotations:annotations != {} AND is_public
             THEN 1
@@ -1528,7 +1561,7 @@ select
         END
     )
     / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
-    ) as percent_annotated,
+    ), 2) as percent_annotated,
     count_if(is_public) as public_count
 FROM
     project_latest;
@@ -1537,10 +1570,14 @@ FROM
 select
     count(distinct user_id) as number_of_unique_users,
     count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
     min(record_date),
     max(record_date)
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     association_object_type = 'FileEntity' and
