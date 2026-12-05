@@ -255,41 +255,42 @@ where
         9606115,
         9605543,
         9605351,
-        // 9606506,
-        9606091,
+        -- 9606506, --only staging EL-LLFS
+        -- 9606091, --archived ELITE
         9605444,
         9605700
     );
 
-// Get count of data access requests prior to the date anchor
-select
-    count(*)
-from
-    sage.governance.data_access_submission_dashboard
-where
-    submitted_on <= $DATE_ANCHOR and
-    access_requirement_id in (
-        9603055,
-        9605913,
-        9606644,
-        9606593,
-        9606557,
-        9606541,
-        9606508,
-        9605435,
-        9605422,
-        9605255,
-        9605240,
-        9606270,
-        9606268,
-        9606115,
-        9605543,
-        9605351,
-        -- 9606506,
-        9606091,
-        9605444,
-        9605700
-    );
+// State of each data access request at the date anchor, based on its last reviewed submission
+WITH s AS (
+    SELECT data_access_request_id, data_access_submission_id, reviewed_on, submission_status
+    FROM sage.governance.data_access_submission_dashboard
+    WHERE access_requirement_id IN (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+        9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+        9605444, 9605700)
+      -- only submissions with a review decision made on or before the anchor
+      AND submission_status IN ('Approved', 'Rejected')
+      AND reviewed_on < DATEADD(day, 1, $DATE_ANCHOR::DATE)
+    -- most recently reviewed submission per request
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY data_access_request_id
+                               ORDER BY reviewed_on DESC, data_access_submission_id DESC) = 1
+)
+SELECT COALESCE(submission_status, 'Total') AS state,
+       COUNT(*) AS requests,
+       ROUND(100 * requests / SUM(requests) OVER (PARTITION BY GROUPING(submission_status)), 1) AS pct
+FROM s
+GROUP BY GROUPING SETS ((submission_status), ())
+ORDER BY requests DESC;
+
+// count of distinct requests submitted before anchor
+SELECT COUNT(DISTINCT data_access_request_id) AS requests
+FROM sage.governance.data_access_submission_dashboard
+WHERE access_requirement_id IN (
+    9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+    9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+    9605444, 9605700)
+  AND submitted_on < DATEADD(day, 1, $DATE_ANCHOR::DATE);
 
 // Get count of data access submissions reviewed prior to the date anchor
 WITH t AS (
@@ -302,8 +303,8 @@ WITH t AS (
     AND agg_period_start <= $DATE_ANCHOR
     AND agg_access_requirement_id IN (
         9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
-        9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351, -- 9606506,
-        9606091, 9605444, 9605700)
+        9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+        9605444, 9605700)
 )
 SELECT received, approved, rejected, cancelled,
        received - approved - rejected - cancelled AS pending,
@@ -314,6 +315,7 @@ SELECT received, approved, rejected, cancelled,
 FROM t;
 
 // Extract rejection rate status
+// The results of this was handed off to do LLM analysis of rejection reasons
 SELECT
     data_access_submission_dashboard.data_access_submission_id,
     data_access_submission_dashboard.submission_status_reason,
@@ -322,7 +324,7 @@ SELECT
 FROM
     sage.governance.data_access_submission_dashboard
 LEFT JOIN
-    synapse_rds_snapshot.prod_595.research_project ON
+    synapse_data_warehouse.rds_raw.research_project ON
     data_access_submission_dashboard.research_project_id = research_project.id
 WHERE
     data_access_submission_dashboard.reviewed_on <= $DATE_ANCHOR AND
@@ -344,8 +346,6 @@ WHERE
         9606115,
         9605543,
         9605351,
-        -- 9606506,
-        9606091,
         9605444,
         9605700
     );
@@ -373,7 +373,10 @@ WITH delegated_ars AS (
     WHERE
         acl_latest.owner_type = 'ACCESS_REQUIREMENT'
         AND ARRAY_CONTAINS('REVIEW_SUBMISSIONS'::VARIANT, acl_latest.access_type)
-        AND acl_latest.principal_id NOT IN (464532, 3454756)
+        AND acl_latest.principal_id NOT IN (
+            464532, --ACT Team
+            3454756 --Testingtoday: Natosha's test user
+        )
         AND accessrequirement_latest.name NOT ILIKE '%test%'
         AND accessrequirement_latest.name NOT ILIKE '%demo%'
         AND accessrequirement_latest.name NOT ILIKE '%chili crisp%'
@@ -458,6 +461,37 @@ WHERE agg_period = 'DAILY'
     ORDER BY GROUPING(agg_access_requirement_id), agg_access_requirement_id;
 
 // Annual rewnewals and updates + users
+-- WITH changes AS (                  -- one row per person per approved change
+--     SELECT c.data_access_submission_id,
+--            c.accessor_id,
+--            c.accessor_change_type,
+--            c.access_requirement_id,
+--            c.access_requirement_version,
+--            c.change_established_on,
+--            c.access_expires_on,
+--            s.created_by,                       -- the requester
+--            s.submission_type
+--     FROM synapse_data_warehouse.synapse_event.ACCESSOR_CHANGE_EVENT c
+--     JOIN synapse_data_warehouse.synapse_event.DATA_ACCESS_SUBMISSION_EVENT s
+--       USING (data_access_submission_id)
+--     WHERE s.submission_type IN ('Annual Renewal', 'Update')
+--       AND c.change_established_on < DATEADD(day, 1, $DATE_ANCHOR::DATE) -- when the submission was approved
+-- ),
+-- per_request AS (
+--     SELECT data_access_submission_id, created_by, COUNT(DISTINCT accessor_id) AS n_people
+--     FROM changes GROUP BY 1, 2
+-- ),
+-- per_requester AS (
+--     SELECT created_by, MAX(n_people) AS max_people
+--     FROM per_request GROUP BY 1
+-- )
+-- SELECT
+--     (SELECT COUNT(*) FROM per_request)                  AS approved_requests,
+--     (SELECT COUNT(*) FROM per_requester)                AS requesters,
+--     COUNT(DISTINCT accessor_id)                         AS people_covered,
+--     COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
+-- FROM changes;
+
 WITH changes AS (                  -- one row per person per approved change
     SELECT c.data_access_submission_id,
            c.accessor_id,
@@ -473,8 +507,22 @@ WITH changes AS (                  -- one row per person per approved change
       USING (data_access_submission_id)
     WHERE s.submission_type IN ('Annual Renewal', 'Update')
       AND c.change_established_on < DATEADD(day, 1, $DATE_ANCHOR::DATE) -- when the submission was approved
-),
-per_request AS (
+      AND c.access_requirement_id IN (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508,
+        9605435, 9605422, 9605255, 9605240, 9606270, 9606268, 9606115,
+        9605543, 9605351, 9606506, 9606091, 9605444, 9605700,
+        9604916,  -- AstraZeneca AR
+        9606040,  -- DiaTrend - Advanced Diabetes Technology
+        9606090,  -- PU.1 Data Use Statement
+        9606180,  -- ALS FTD Single Nuclei Sequencing
+        9606310,  -- Methuselah KYC
+        9606412,  -- high dimensional immunophenotyping
+        9606433,  -- A4 LEARN - Production Managed AR
+        9606614,  -- NF Cutaneous Neurofibroma Data Resource
+        9606621,  -- HABS Managed AR
+        9606645   -- GENIE Access Requirement_external link
+    )
+), per_request AS (
     SELECT data_access_submission_id, created_by, COUNT(DISTINCT accessor_id) AS n_people
     FROM changes GROUP BY 1, 2
 ),
@@ -488,6 +536,47 @@ SELECT
     COUNT(DISTINCT accessor_id)                         AS people_covered,
     COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
 FROM changes;
+
+// was someone eventually approved
+with s as (
+    select *,
+           -- state of the submission at the cutoff: reviewed after the cutoff = still pending
+           iff(submission_status in ('Approved', 'Rejected')
+               and (reviewed_on is null or reviewed_on >= dateadd(day, 1, $DATE_ANCHOR::date)),
+               'Pending at cutoff', submission_status) as status_at_cutoff
+    from sage.governance.data_access_submission_dashboard
+    where access_requirement_id in (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+    )
+      and submitted_on < dateadd(day, 1, $DATE_ANCHOR::date)
+),
+-- one row per submission: earliest approval (by the cutoff) of this or any later submission in the same request
+d as (
+    select
+        s.data_access_submission_id,
+        any_value(s.status_at_cutoff) as status,
+        any_value(s.submitted_on) as sub_on,
+        min(iff(l.submission_status = 'Approved'
+                and l.reviewed_on < dateadd(day, 1, $DATE_ANCHOR::date),
+                l.reviewed_on, null)) as appr_on
+    from s
+    left join s l
+        on l.data_access_request_id = s.data_access_request_id
+        and l.submitted_on >= s.submitted_on
+    group by s.data_access_submission_id
+)
+select
+    coalesce(status, 'all') as cohort,
+    count(*) as submissions,
+    round(submissions / sum(submissions) over (partition by grouping(status)) * 100, 1) as pct_of_all,
+    count(appr_on) as eventually_approved,
+    round(eventually_approved / submissions * 100, 1) as pct_eventually_approved
+from d
+group by grouping sets ((status), ())
+order by submissions desc;
+
 
 // 4. FAIR in practice… and its hidden labor
 // 4.2 The metadata gap, and why it matters most
@@ -1626,6 +1715,52 @@ LEFT JOIN
 where
     project_id = 51364943 and
     record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
+
+// data access submission volume 2025 vs 2026
+with s as (
+    select submitted_on
+    from sage.governance.data_access_submission_dashboard
+    where access_requirement_id in (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+    )
+),
+w as (
+    select 'Calendar year (2026 partial)' as comparison,
+           count_if(year(submitted_on) = 2025) as y2025,
+           count_if(year(submitted_on) = 2026) as y2026
+    from s
+    union all
+    select 'Same period, Dec-04 previous year - Dec 3',
+           count_if(submitted_on >= '2024-12-04' and submitted_on < '2025-12-04'),
+           count_if(submitted_on >= '2025-12-04' and submitted_on < '2026-12-04')
+    from s
+)
+select comparison, y2025, y2026,
+       round((y2026 - y2025) / nullif(y2025, 0) * 100, 1) as pct_change
+from w;
+
+// average review time
+-- Past 12 months from the daily aggregate, 18 ARs.
+-- Event-dated: received = submitted in period; approved/rejected/reviewed = decided in period.
+select
+    sum(received_count) as received,
+    sum(reviewed_count) as reviewed,
+    sum(approved_count) as approved,
+    sum(rejected_count) as rejected,
+    sum(cancelled_count) as cancelled,
+    round(sum(sum_weekdays_to_review) / nullif(sum(reviewed_count), 0), 2) as avg_weekdays_to_review,
+    round(sum(sum_attempts_to_approval) / nullif(sum(approved_count), 0), 2) as avg_attempts_per_approval,
+    max(max_attempt) as max_attempt
+from synapse_data_warehouse.synapse_aggregate.data_access_submission_aggregate
+where agg_period = 'DAILY'
+  and agg_period_start >= '2025-12-04' and agg_period_start < '2026-12-04'
+  and agg_access_requirement_id in (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+  );
 
 // 5. Community as the engine of sustainability
 
