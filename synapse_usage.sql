@@ -1,5 +1,13 @@
+
+-- Synapse data warehouse analysis queries
+-- Co-authored with CoCo
 // ABSTRACT & INTRODUCTION
-// Total petabytes uploaded to synapse that live within our servers before 08/01/2025
+// Date anchor points
+SET DATE_ANCHOR = DATE('2025-08-07');
+SET YEAR_ANCHOR = YEAR($DATE_ANCHOR);
+
+// 2. A platform at scale
+// Total petabytes uploaded to synapse that live within our servers before DATE_ANCHOR
 with filtered_files as (
     SELECT
         CONCAT(BUCKET, '/', KEY) as S3_URL,
@@ -17,8 +25,8 @@ with filtered_files as (
         AND
         -- NOT MARKED FOR GARBAGE COLLECTION
         STATUS != 'ARCHIVED' AND NOT IS_PREVIEW AND
-        -- UPLOADED BEFORE 08/01/2025
-        CREATED_ON < DATE('2025-08-01')
+        -- UPLOADED BEFORE DATE_ANCHOR
+        CREATED_ON <= $DATE_ANCHOR
     GROUP BY
         S3_URL, CONTENT_MD5
     ORDER BY
@@ -29,7 +37,6 @@ select
 from
     filtered_files;
 
-// ABSTRACT & INTRODUCTION
 // petabytes uploaded over time (Figure 1)
 WITH file_details AS (
     SELECT
@@ -43,11 +50,10 @@ WITH file_details AS (
         BUCKET IS NOT NULL
         AND STATUS != 'ARCHIVED'
         AND NOT IS_PREVIEW
-        AND CREATED_ON < DATE('2025-08-01')
+        AND CREATED_ON <= $DATE_ANCHOR
     GROUP BY
         s3_url, CONTENT_MD5
 )
-
 SELECT
     first_upload_year,
     SUM(content_size) / power(10, 15) AS pb_uploaded_this_year,
@@ -59,74 +65,107 @@ GROUP BY
 ORDER BY
     first_upload_year;
 
+// Total users created by date anchor
+select
+    count(distinct id) as number_of_users
+from
+    synapse_data_warehouse.synapse_raw.userprofilesnapshot
+where
+    YEAR(created_on) <= $YEAR_ANCHOR;
 
-// 2.2 Synapse users and data use
-// Number of synapse accounts created per year 2012-2024 (Table 2)
+// Number of synapse accounts created per year 2012-2025
+WITH dedup_users AS (
+    SELECT
+        DISTINCT id, created_on
+    FROM
+        synapse_data_warehouse.synapse_raw.userprofilesnapshot
+    WHERE
+        YEAR(created_on) <= $YEAR_ANCHOR
+)
 select
     YEAR(created_on) as created_on_yr,
     count(*) as number_of_users_created_accounts
 from
-    synapse_data_warehouse.synapse.userprofile_latest
+    dedup_users
 where
     created_on is not null and
-    created_on_yr < 2025
+    YEAR(created_on) <= $YEAR_ANCHOR
 group by
-    created_on_yr
+    YEAR(created_on)
+order by
+    YEAR(created_on);
 
-// 2.2 Synapse users and data use
-// In 2024, there were 43,510,660 download events across 5,029,700 Synapse files,
-// an average of 119,207 file download events per day
+// In 2025, among the registered Synapse users, there were 23,982 users that downloaded at least one file on Synapse
+WITH users_with_activity (user_id) AS (
+    select
+        user_id
+    from
+        synapse_data_warehouse.synapse_event.objectdownload_event
+    WHERE
+        YEAR(record_date) = $YEAR_ANCHOR
+    UNION
+    select
+        user_id
+    from
+        synapse_data_warehouse.synapse_event.fileupload_event
+    WHERE
+        YEAR(record_date) = $YEAR_ANCHOR
+)
+SELECT
+    COUNT(DISTINCT USER_ID) AS USERS_WITH_ACTIVITY
+FROM
+    users_with_activity;
+
+// In YEAR_ANCHOR, how many download events were there across how many Synapse files,
+// What was the average file download events per day
 // Only include file entity downloads
 select
     count(*) as number_of_downloads,
-    count(distinct file_handle_id) as number_of_files,
+    count(distinct association_object_id) as number_of_file_entities,
     count(distinct user_id) as number_of_unique_users,
+    sum(file_latest.content_size) / power(10, 15) as size_in_pb,
     number_of_downloads/365 as avg_downloads_per_day
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    objectdownload_event.file_handle_id = file_latest.id
 where
-    YEAR(record_date)= 2024 and
+    YEAR(record_date)= $YEAR_ANCHOR and
     association_object_id is not null and
     association_object_type = 'FileEntity' and
-    // TODO update this to only be files?
     project_id IS NOT NULL;
 
-// 2.2 Synapse users and data use
-// Total number of files in Synapse as of 08/01/2025
-with node_latest_before_2025_08_01 as (
-    select
-        *
-    from
-        synapse_data_warehouse.synapse_event.node_event
-    where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
-        node_type = 'file'
-    qualify row_number() over (
-        partition by id
-        order by change_timestamp desc, snapshot_timestamp desc
-    ) = 1
-)
-select
-    count(*)
-from
-    node_latest_before_2025_08_01
-where not (
-    change_type = 'DELETE'
-    or benefactor_id = '1681355'
-    or parent_id     = '1681355'
-);
+// finding that "programmatic (API) access is the dominant mode of use" lacks its supporting percentage in every draft (see Section 4).
+SELECT
+    access_event.client,
+    count(*) as number_of_downloads
+FROM
+    synapse_data_warehouse.synapse_event.objectdownload_event
+JOIN
+    synapse_data_warehouse.synapse_event.access_event ON
+    objectdownload_event.session_id = access_event.session_id
+WHERE
+    YEAR(objectdownload_event.record_date) = $YEAR_ANCHOR and
+    YEAR(access_event.record_date) = $YEAR_ANCHOR and
+    objectdownload_event.association_object_id is not null and
+    objectdownload_event.association_object_type = 'FileEntity' and
+    objectdownload_event.project_id IS NOT NULL and
+    access_event.client not in ('UNKNOWN', 'JAVA')
+GROUP BY
+    access_event.client;
 
-// 2.3 Synapse’s data governance infrastructure
-// number of is_restricted / is_controlled / is_public combinations
-with node_latest_before_2025_08_01 as (
+// 3. Governance as the operationalization of TRUST and CARE
+// 3.1 A spectrum, not a switch
+// number of is_restricted / is_controlled / is_public combinations before DATE_ANCHOR
+with node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        modified_on <= $DATE_ANCHOR and
+        snapshot_date >= $DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
         partition by id
@@ -136,7 +175,7 @@ with node_latest_before_2025_08_01 as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
     WHERE
         NOT (
             CHANGE_TYPE = 'DELETE' OR
@@ -146,145 +185,510 @@ with node_latest_before_2025_08_01 as (
 )
 select
     COUNT(*) AS total_files,
+    COUNT(DISTINCT id) as num_entities,
     SUM(CASE WHEN is_public THEN 1 ELSE 0 END) AS num_public_files,
     SUM(CASE WHEN is_public and is_controlled and not is_restricted THEN 1 ELSE 0 END) AS num_public_and_only_controlled,
-    SUM(CASE WHEN is_public and is_restricted and not is_controlled THEN 1 ELSE 0 END) AS num_public_and_only_clickwrap, 
-    SUM(CASE WHEN is_public and (is_controlled or is_restricted) THEN 1 ELSE 0 END) AS num_public_and_controlled_access,
-    SUM(CASE WHEN is_public and is_restricted and is_controlled THEN 1 ELSE 0 END) AS num_public_and_controlled_and_clickwrap, 
+    SUM(CASE WHEN is_public and is_restricted and not is_controlled THEN 1 ELSE 0 END) AS num_public_and_only_clickwrap,
+    SUM(CASE WHEN is_public and (is_controlled or is_restricted) THEN 1 ELSE 0 END) AS num_public_and_controlled_or_clickwrap,
+    SUM(CASE WHEN is_public and is_restricted and is_controlled THEN 1 ELSE 0 END) AS num_public_and_controlled_and_clickwrap,
     SUM(CASE WHEN is_public and is_controlled THEN 1 ELSE 0 END) AS num_public_and_controlled,
     SUM(CASE WHEN is_public and is_restricted THEN 1 ELSE 0 END) AS num_public_and_clickwrap,
 from
     all_non_deleted_nodes_before_date;
 
-// 2.3 Synapse’s data governance infrastructure
-// Upload csv from get_access_requirements.py into snowflake
-// access approval distribution
-select
-    state,
-    count(*) as number_of_access_approvals
-from
-    sage.scidata.access_approvals
-group by
-    state;
-
-// 2.3 Synapse’s data governance infrastructure
-// Number of renewal submissions
+// adding percentages
+WITH node_latest_before_date_anchor AS (
+    SELECT *
+    FROM synapse_data_warehouse.synapse_event.node_event
+    WHERE modified_on <= $DATE_ANCHOR
+      AND snapshot_date >= $DATE_ANCHOR - INTERVAL '30 days'
+      AND node_type = 'file'
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY id
+        ORDER BY change_timestamp DESC, snapshot_timestamp DESC
+    ) = 1
+),
+all_non_deleted_nodes_before_date AS (
+    SELECT *
+    FROM node_latest_before_date_anchor
+    WHERE NOT (
+        change_type = 'DELETE'
+        OR benefactor_id = '1681355'
+        OR parent_id = '1681355'
+    )
+),
+counts AS (
+    SELECT
+        COUNT(*) AS total_files,
+        SUM(CASE WHEN is_public THEN 1 ELSE 0 END) AS num_public_files,
+        SUM(CASE WHEN is_public AND is_controlled AND NOT is_restricted
+                 THEN 1 ELSE 0 END) AS num_public_and_only_controlled,
+        SUM(CASE WHEN is_public AND is_restricted AND is_controlled
+                 THEN 1 ELSE 0 END) AS num_public_and_controlled_and_clickwrap,
+        SUM(CASE WHEN is_public AND is_controlled
+                 THEN 1 ELSE 0 END) AS num_public_and_controlled,
+    FROM all_non_deleted_nodes_before_date
+)
 SELECT
-    SUM(
-        CASE
-            WHEN access_approvals.isrenewalsubmission THEN 1
-            ELSE 0
-        END
-    ) AS total_true
-fromsage.scidata.access_approvals;
+    counts.*,
+    ROUND(100.0 * num_public_and_controlled
+        / NULLIF(num_public_files, 0), 1) AS pct_num_public_and_controlled,
+    ROUND(100.0 * num_public_and_controlled_and_clickwrap
+        / NULLIF(num_public_and_controlled, 0), 1) AS pct_public_or_controlled_clickwrap,
+    ROUND(100.0 * num_public_and_only_controlled
+        / NULLIF(num_public_and_controlled, 0), 1)
+        AS pct_public_or_controlled_controlled
+FROM counts;
 
-// 2.3 Synapse’s data governance infrastructure
-// Detailed access approval table
-SELECT
-    ACCESSREQUIREMENT_LATEST.NAME,
-    ACCESSREQUIREMENT_LATEST.CONCRETE_TYPE,
-    USERPROFILE_LATEST.USER_NAME,
-    ARRAY_SIZE(ACCESSORCHANGES) AS NUMBEROFREQUESTERS,
-    ACCESS_APPROVALS.*,
-    ACCESS_APPROVALS.researchProjectSnapshot:institution
-FROM
-    SAGE.SCIDATA.ACCESS_APPROVALS
-JOIN
-    SYNAPSE_DATA_WAREHOUSE.SYNAPSE.USERPROFILE_LATEST
-    ON ACCESS_APPROVALS.SUBMITTEDBY = USERPROFILE_LATEST.ID
-JOIN
-    SYNAPSE_DATA_WAREHOUSE.SYNAPSE.ACCESSREQUIREMENT_LATEST
-    ON ACCESS_APPROVALS.ACCESSREQUIREMENTID = ACCESSREQUIREMENT_LATEST.ID;
-
-// 2.3 Synapse’s data governance infrastructure
-// Institution distribution of access approvals
-select
-    ACCESS_APPROVALS.researchProjectSnapshot:institution as institution,
-    count(*) as number_of_access_approvals
-from
-    SAGE.SCIDATA.ACCESS_APPROVALS
-group by
-    institution;
-
-// 2.3 Synapse’s data governance infrastructure
-// Number of access approvals by access requirement
-SELECT
-    ACCESSREQUIREMENT_LATEST.NAME,
-    ACCESSREQUIREMENT_LATEST.ID,
-    count(*) as number_of_access_approvals
-    -- modifiedon - submittedon as timetoresponse
-FROM
-    SAGE.SCIDATA.ACCESS_APPROVALS
-JOIN
-    SYNAPSE_DATA_WAREHOUSE.SYNAPSE.ACCESSREQUIREMENT_LATEST
-    ON ACCESS_APPROVALS.ACCESSREQUIREMENTID = ACCESSREQUIREMENT_LATEST.ID
-group by
-    ACCESSREQUIREMENT_LATEST.ID,
-    ACCESSREQUIREMENT_LATEST.NAME;
-
-// 2.4.3 The cost of reuse: data egress
-// UKB data users and volume Nov 1, 2023 - Nov 30, 2023
-select
-    count(distinct user_id)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-where
-    project_id = 51364943 and
-    record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
-
-select
-    sum(file_latest.content_size) / power(10, 12) as size_in_tb
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-join
-    synapse_data_warehouse.synapse.file_latest
-    on objectdownload_event.file_handle_id = file_latest.id
-where
-    project_id = 51364943 and
-    record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
-
-// 2.4.3 The cost of reuse: data egress
-// UKB data users and volume 2024
-select
-    count(distinct user_id)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-where
-    project_id = 51364943 and
-    record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
-
-select
-    sum(file_latest.content_size) / power(10, 12) as size_in_tb
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-join
-    synapse_data_warehouse.synapse.file_latest
-    on objectdownload_event.file_handle_id = file_latest.id
-where
-    project_id = 51364943 and
-    record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
-
-// 2.5.3 Portals
-// Table 4: storage volume before 08/01/2025
-// ADTR
-with node_latest_before_2025_08_01 as (
+// Number of open data nodes 
+with node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        modified_on <= $DATE_ANCHOR and
+        snapshot_date >= $DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
         partition by id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), all_non_deleted_nodes_before_date as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+SELECT
+    all_non_deleted_nodes_before_date.NODE_TYPE,
+    count(*)
+FROM
+    synapse_rds_snapshot.prod_595.data_type
+JOIN
+    all_non_deleted_nodes_before_date ON
+    data_type.OBJECT_ID = all_non_deleted_nodes_before_date.id
+WHERE
+    data_type.DATA_TYPE = 'OPEN_DATA'
+GROUP BY
+    all_non_deleted_nodes_before_date.NODE_TYPE;
+
+// 3.2 The measurable friction of doing this right
+// Confirm access rquirement names
+select
+    distinct id, name
+from
+    synapse_data_warehouse.synapse.accessrequirement_latest
+where
+    id in (
+        9603055,
+        9605913,
+        9606644,
+        9606593,
+        9606557,
+        9606541,
+        9606508,
+        9605435,
+        9605422,
+        9605255,
+        9605240,
+        9606270,
+        9606268,
+        9606115,
+        9605543,
+        9605351,
+        -- 9606506, --only staging EL-LLFS
+        -- 9606091, --archived ELITE
+        9605444,
+        9605700
+    );
+
+// State of each data access request at the date anchor, based on its last reviewed submission
+WITH s AS (
+    SELECT data_access_request_id, data_access_submission_id, reviewed_on, submission_status
+    FROM sage.governance.data_access_submission_dashboard
+    WHERE access_requirement_id IN (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+        9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+        9605444, 9605700)
+      -- only submissions with a review decision made on or before the anchor
+      AND submission_status IN ('Approved', 'Rejected')
+      AND reviewed_on < DATEADD(day, 1, $DATE_ANCHOR::DATE)
+    -- most recently reviewed submission per request
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY data_access_request_id
+                               ORDER BY reviewed_on DESC, data_access_submission_id DESC) = 1
+)
+SELECT COALESCE(submission_status, 'Total') AS state,
+       COUNT(*) AS requests,
+       ROUND(100 * requests / SUM(requests) OVER (PARTITION BY GROUPING(submission_status)), 1) AS pct
+FROM s
+GROUP BY GROUPING SETS ((submission_status), ())
+ORDER BY requests DESC;
+
+// count of distinct requests submitted before anchor
+SELECT COUNT(DISTINCT data_access_request_id) AS requests
+FROM sage.governance.data_access_submission_dashboard
+WHERE access_requirement_id IN (
+    9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+    9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+    9605444, 9605700)
+  AND submitted_on < DATEADD(day, 1, $DATE_ANCHOR::DATE);
+
+// Get count of data access submissions reviewed prior to the date anchor
+WITH t AS (
+  SELECT SUM(received_count)  AS received,
+         SUM(approved_count)  AS approved,
+         SUM(rejected_count)  AS rejected,
+         SUM(cancelled_count) AS cancelled
+  FROM synapse_data_warehouse.synapse_aggregate.DATA_ACCESS_SUBMISSION_AGGREGATE
+  WHERE agg_period = 'DAILY'
+    AND agg_period_start <= $DATE_ANCHOR
+    AND agg_access_requirement_id IN (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+        9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+        9605444, 9605700)
+)
+SELECT received, approved, rejected, cancelled,
+       received - approved - rejected - cancelled AS pending,
+       ROUND(100 * approved  / NULLIF(received, 0), 1) AS pct_approved,
+       ROUND(100 * rejected  / NULLIF(received, 0), 1) AS pct_rejected,
+       ROUND(100 * cancelled / NULLIF(received, 0), 1) AS pct_cancelled,
+       ROUND(100 * (received - approved - rejected - cancelled) / NULLIF(received, 0), 1) AS pct_pending
+FROM t;
+
+// Extract rejection rate status
+// The results of this was handed off to do LLM analysis of rejection reasons
+SELECT
+    data_access_submission_dashboard.data_access_submission_id,
+    data_access_submission_dashboard.submission_status_reason,
+    data_access_submission_dashboard.submission_status,
+    TO_VARCHAR(research_project.idu, 'UTF-8') as IDU
+FROM
+    sage.governance.data_access_submission_dashboard
+LEFT JOIN
+    synapse_data_warehouse.rds_raw.research_project ON
+    data_access_submission_dashboard.research_project_id = research_project.id
+WHERE
+    data_access_submission_dashboard.reviewed_on <= $DATE_ANCHOR AND
+    data_access_submission_dashboard.submission_status = 'Rejected' AND
+    data_access_submission_dashboard.access_requirement_id in (
+        9603055,
+        9605913,
+        9606644,
+        9606593,
+        9606557,
+        9606541,
+        9606508,
+        9605435,
+        9605422,
+        9605255,
+        9605240,
+        9606270,
+        9606268,
+        9606115,
+        9605543,
+        9605351,
+        9605444,
+        9605700
+    );
+
+// delegated governance (and determinng how many production ARs there are)
+// Projects that have AR's associated to them
+WITH delegated_ars AS (
+    SELECT
+        DISTINCT accessrequirement_latest.id,
+            accessrequirement_latest.name,
+            COALESCE(userprofile_latest.user_name, team_latest.name) AS user_or_team_name,
+            accessrequirement_latest.created_on,
+            accessrequirement_latest.subjects_ids
+    FROM
+        synapse_data_warehouse.synapse.acl_latest
+    JOIN
+        synapse_data_warehouse.synapse.accessrequirement_latest
+        ON acl_latest.owner_id = accessrequirement_latest.id
+    LEFT JOIN
+        synapse_data_warehouse.synapse.userprofile_latest ON
+        acl_latest.principal_id = userprofile_latest.id
+    LEFT JOIN
+        synapse_data_warehouse.synapse.team_latest ON
+        acl_latest.principal_id = team_latest.id
+    WHERE
+        acl_latest.owner_type = 'ACCESS_REQUIREMENT'
+        AND ARRAY_CONTAINS('REVIEW_SUBMISSIONS'::VARIANT, acl_latest.access_type)
+        AND acl_latest.principal_id NOT IN (
+            464532, --ACT Team
+            3454756 --Testingtoday: Natosha's test user
+        )
+        AND accessrequirement_latest.name NOT ILIKE '%test%'
+        AND accessrequirement_latest.name NOT ILIKE '%demo%'
+        AND accessrequirement_latest.name NOT ILIKE '%chili crisp%'
+        AND accessrequirement_latest.id NOT IN (
+            9605981, -- File-Specific AR
+            9606051, -- Controlled-Access Star Map
+            9606256, -- Controlled requirement for reg training
+            9606148, -- Sample Managed Access Requirement
+            9605226, -- NPH Biopsy Project Mock-up
+            9606741, -- HABS Managed AR v.2 - Canceled
+            9606402, -- AR Bypass for Team Jo
+            9606422, -- A4 LEARN - Pilot Managed AR
+            9605991, -- Schematics
+            9606630, -- Non Team Lupus Skin
+            9606899, -- CLASSIC - Breast Cancer Study (this is a Test)
+            9606856, -- 9606856
+            9605659, -- MTB Construct Validation
+            9605659, -- Schematics
+            9606912, -- CLASSIC_NCSU-ADRD
+            9606285 -- Gamma Folder Managed AR
+        )
+), flatten_ars_with_entities AS (
+    SELECT
+        delegated_ars.id AS access_requirement_id,
+        delegated_ars.name AS access_requirement_name,
+        delegated_ars.user_or_team_name AS delegated_governance_user_or_team_name,
+        delegated_ars.created_on AS access_requirement_created_on,
+        subject.value:id::STRING AS entity_id,
+        node_latest.name AS entity_name,
+        node_latest.node_type AS entity_type,
+        node_latest.project_id as entity_project_id,
+        -- IFF(challenge.id IS NOT NULL, TRUE, FALSE) AS is_challenge_project
+    FROM
+        delegated_ars,
+        LATERAL FLATTEN(INPUT => delegated_ars.subjects_ids) AS subject
+    JOIN
+        synapse_data_warehouse.synapse.node_latest
+        ON REGEXP_REPLACE(entity_id, '^syn', '') = node_latest.id
+    WHERE
+        access_requirement_created_on < $DATE_ANCHOR
+)
+SELECT
+    flatten_ars_with_entities.*,
+    node_latest.name as entity_project_name,
+    challenge.id as challenge_id,
+FROM
+    flatten_ars_with_entities
+LEFT JOIN
+    synapse_data_warehouse.rds_raw.challenge ON
+    flatten_ars_with_entities.entity_project_id = challenge.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.node_latest ON
+    flatten_ars_with_entities.entity_project_id = node_latest.id
+ORDER BY
+    access_requirement_id ASC;
+
+
+// delegated governance statistics
+SELECT
+    COALESCE(TO_VARCHAR(agg_access_requirement_id), 'TOTAL') AS access_requirement_id,
+    SUM(received_count)  AS received,
+    SUM(approved_count)  AS approved,
+    SUM(rejected_count)  AS rejected,
+    SUM(cancelled_count) AS cancelled,
+    ROUND(SUM(approved_count) / NULLIF(SUM(rejected_count), 0), 1) AS approvals_per_rejection
+FROM synapse_data_warehouse.synapse_aggregate.DATA_ACCESS_SUBMISSION_AGGREGATE
+WHERE agg_period = 'DAILY'
+    AND agg_period_start <= $DATE_ANCHOR
+    AND agg_access_requirement_id IN (
+        9604916,  -- AstraZeneca AR
+        9606040,  -- DiaTrend - Advanced Diabetes Technology
+        9606090,  -- PU.1 Data Use Statement
+        9606180,  -- ALS FTD Single Nuclei Sequencing
+        9606310,  -- Methuselah KYC
+        9606412,  -- high dimensional immunophenotyping
+        9606433,  -- A4 LEARN - Production Managed AR
+        9606614,  -- NF Cutaneous Neurofibroma Data Resource
+        9606621,  -- HABS Managed AR
+        9606645   -- GENIE Access Requirement_external link
+    )
+    GROUP BY ROLLUP (agg_access_requirement_id)
+    ORDER BY GROUPING(agg_access_requirement_id), agg_access_requirement_id;
+
+// Annual rewnewals and updates + users
+-- WITH changes AS (                  -- one row per person per approved change
+--     SELECT c.data_access_submission_id,
+--            c.accessor_id,
+--            c.accessor_change_type,
+--            c.access_requirement_id,
+--            c.access_requirement_version,
+--            c.change_established_on,
+--            c.access_expires_on,
+--            s.created_by,                       -- the requester
+--            s.submission_type
+--     FROM synapse_data_warehouse.synapse_event.ACCESSOR_CHANGE_EVENT c
+--     JOIN synapse_data_warehouse.synapse_event.DATA_ACCESS_SUBMISSION_EVENT s
+--       USING (data_access_submission_id)
+--     WHERE s.submission_type IN ('Annual Renewal', 'Update')
+--       AND c.change_established_on < DATEADD(day, 1, $DATE_ANCHOR::DATE) -- when the submission was approved
+-- ),
+-- per_request AS (
+--     SELECT data_access_submission_id, created_by, COUNT(DISTINCT accessor_id) AS n_people
+--     FROM changes GROUP BY 1, 2
+-- ),
+-- per_requester AS (
+--     SELECT created_by, MAX(n_people) AS max_people
+--     FROM per_request GROUP BY 1
+-- )
+-- SELECT
+--     (SELECT COUNT(*) FROM per_request)                  AS approved_requests,
+--     (SELECT COUNT(*) FROM per_requester)                AS requesters,
+--     COUNT(DISTINCT accessor_id)                         AS people_covered,
+--     COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
+-- FROM changes;
+
+WITH changes AS (                  -- one row per person per approved change
+    SELECT c.data_access_submission_id,
+           c.accessor_id,
+           c.accessor_change_type,
+           c.access_requirement_id,
+           c.access_requirement_version,
+           c.change_established_on,
+           c.access_expires_on,
+           s.created_by,                       -- the requester
+           s.submission_type
+    FROM synapse_data_warehouse.synapse_event.ACCESSOR_CHANGE_EVENT c
+    JOIN synapse_data_warehouse.synapse_event.DATA_ACCESS_SUBMISSION_EVENT s
+      USING (data_access_submission_id)
+    WHERE s.submission_type IN ('Annual Renewal', 'Update')
+      AND c.change_established_on < DATEADD(day, 1, $DATE_ANCHOR::DATE) -- when the submission was approved
+      AND c.access_requirement_id IN (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508,
+        9605435, 9605422, 9605255, 9605240, 9606270, 9606268, 9606115,
+        9605543, 9605351, 9606506, 9606091, 9605444, 9605700,
+        9604916,  -- AstraZeneca AR
+        9606040,  -- DiaTrend - Advanced Diabetes Technology
+        9606090,  -- PU.1 Data Use Statement
+        9606180,  -- ALS FTD Single Nuclei Sequencing
+        9606310,  -- Methuselah KYC
+        9606412,  -- high dimensional immunophenotyping
+        9606433,  -- A4 LEARN - Production Managed AR
+        9606614,  -- NF Cutaneous Neurofibroma Data Resource
+        9606621,  -- HABS Managed AR
+        9606645   -- GENIE Access Requirement_external link
+    )
+), per_request AS (
+    SELECT data_access_submission_id, created_by, COUNT(DISTINCT accessor_id) AS n_people
+    FROM changes GROUP BY 1, 2
+),
+per_requester AS (
+    SELECT created_by, MAX(n_people) AS max_people
+    FROM per_request GROUP BY 1
+)
+SELECT
+    (SELECT COUNT(*) FROM per_request)                  AS approved_requests,
+    (SELECT COUNT(*) FROM per_requester)                AS requesters,
+    COUNT(DISTINCT accessor_id)                         AS people_covered,
+    COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
+FROM changes;
+
+// was someone eventually approved
+with s as (
+    select *,
+           -- state of the submission at the cutoff: reviewed after the cutoff = still pending
+           iff(submission_status in ('Approved', 'Rejected')
+               and (reviewed_on is null or reviewed_on >= dateadd(day, 1, $DATE_ANCHOR::date)),
+               'Pending at cutoff', submission_status) as status_at_cutoff
+    from sage.governance.data_access_submission_dashboard
+    where access_requirement_id in (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+    )
+      and submitted_on < dateadd(day, 1, $DATE_ANCHOR::date)
+),
+-- one row per submission: earliest approval (by the cutoff) of this or any later submission in the same request
+d as (
+    select
+        s.data_access_submission_id,
+        any_value(s.status_at_cutoff) as status,
+        any_value(s.submitted_on) as sub_on,
+        min(iff(l.submission_status = 'Approved'
+                and l.reviewed_on < dateadd(day, 1, $DATE_ANCHOR::date),
+                l.reviewed_on, null)) as appr_on
+    from s
+    left join s l
+        on l.data_access_request_id = s.data_access_request_id
+        and l.submitted_on >= s.submitted_on
+    group by s.data_access_submission_id
+)
+select
+    coalesce(status, 'all') as cohort,
+    count(*) as submissions,
+    round(submissions / sum(submissions) over (partition by grouping(status)) * 100, 1) as pct_of_all,
+    count(appr_on) as eventually_approved,
+    round(eventually_approved / submissions * 100, 1) as pct_eventually_approved
+from d
+group by grouping sets ((status), ())
+order by submissions desc;
+
+
+// 4. FAIR in practice… and its hidden labor
+// 4.2 The metadata gap, and why it matters most
+SET PORTAL_DATE_ANCHOR = DATE('2026-06-01');
+// Metadata percentage
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id
+        order by change_timestamp desc, snapshot_timestamp desc
+
+    ) = 1
+), all_non_deleted_nodes_before_date as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+select
+    sum(CASE
+        WHEN annotations:annotations != {} AND is_public
+        THEN 1
+        ELSE 0
+    END) / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0) AS percent_annotated,
+    count_if(is_public) as public_count
+from
+    all_non_deleted_nodes_before_date;
+
+
+// Table 4: storage volume before date anchor
+// ADTR
+
+// Data volume
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
         order by change_timestamp desc, snapshot_timestamp desc
     ) = 1
 ), project_latest as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
     WHERE
         project_id = 2580853 and
         NOT (
@@ -300,49 +704,44 @@ with node_latest_before_2025_08_01 as (
         max(file_latest.content_size) AS MAX_FILE_SIZE,
     FROM
         SYNAPSE_DATA_WAREHOUSE.SYNAPSE.FILE_LATEST
-    join
+    RIGHT JOIN
         project_latest
         on file_latest.id = project_latest.file_handle_id
     GROUP BY
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb,
-    (
-        select
-            SUM(CASE WHEN project_latest.annotations:annotations != {} and is_public THEN 1 ELSE 0 END) / count(*)
-        from
-            project_latest
-    ) as percent_annotated
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
-// NF-OSI
-with get_view_in_time as (
-    // Get the view of the project as of a certain date.
+// unique data downloaders 1/1/2022 - date_anchor
+select
+    count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 15), 2) as size_in_pb,
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
+where
+    association_object_id is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR and
+    project_id = 2580853;
+
+// percent annotated and public entity count
+with node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        id = 52677631 and
-        modified_on < DATE('2025-08-01')
-    order by modified_on desc LIMIT 1
-), nf_projects as (
-    select
-        cast(scopes.value as integer) as project_id
-    from
-        get_view_in_time,
-        lateral flatten(input => get_view_in_time.scope_ids) scopes
-), node_latest_before_2025_08_01 as (
-    select
-        *
-    from
-        synapse_data_warehouse.synapse_event.node_event
-    where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
         partition by id
@@ -352,10 +751,68 @@ with get_view_in_time as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
+    WHERE
+        project_id = 2580853 and
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+select
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
+
+// NF-OSI
+// data volume
+with get_view_in_time as (
+    // Get the view of the project as of a certain date.
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        id = 52677631 and
+        modified_on < $PORTAL_DATE_ANCHOR
+    order by modified_on desc LIMIT 1
+), nf_projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        get_view_in_time,
+        lateral flatten(input => get_view_in_time.scope_ids) scopes
+), node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
     join
         nf_projects
-        on node_latest_before_2025_08_01.project_id = nf_projects.project_id
+        on node_latest_before_date_anchor.project_id = nf_projects.project_id
     WHERE
         NOT (
             CHANGE_TYPE = 'DELETE' OR
@@ -377,17 +834,106 @@ with get_view_in_time as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb,
-    (
-        select
-            SUM(CASE WHEN project_latest.annotations:annotations != {} and is_public THEN 1 ELSE 0 END) / count(*)
-        from
-            project_latest
-    ) as percent_annotated
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
+// NF-OSI percent annotated and public count
+with get_view_in_time as (
+    // Get the view of the project as of a certain date.
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        id = 52677631 and
+        modified_on < $PORTAL_DATE_ANCHOR
+    order by modified_on desc LIMIT 1
+), nf_projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        get_view_in_time,
+        lateral flatten(input => get_view_in_time.scope_ids) scopes
+), node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    join
+        nf_projects
+        on node_latest_before_date_anchor.project_id = nf_projects.project_id
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+select
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
+
+// unique data downloaders 1/1/2022 - date_anchor
+with get_view_in_time as (
+    // Get the view of the project as of a certain date.
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        id = 52677631 and
+        modified_on < $PORTAL_DATE_ANCHOR
+    order by modified_on desc LIMIT 1
+), nf_projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        get_view_in_time,
+        lateral flatten(input => get_view_in_time.scope_ids) scopes
+)
+select
+    count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_pb,
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+join
+    nf_projects on
+    nf_projects.project_id = objectdownload_event.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
+where
+    association_object_id is not null and
+    -- association_object_type is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR;
 
 // CCKP
 with get_view_in_time as (
@@ -398,7 +944,7 @@ with get_view_in_time as (
         synapse_data_warehouse.synapse_event.node_event
     where
         id = 69808225 and
-        modified_on < DATE('2025-09-14')
+        modified_on < $PORTAL_DATE_ANCHOR
     order by modified_on desc LIMIT 1
 ), projects as (
     select
@@ -406,27 +952,27 @@ with get_view_in_time as (
     from
         get_view_in_time,
         lateral flatten(input => get_view_in_time.scope_ids) scopes
-), node_latest_before_2025_08_01 as (
+), node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
-        partition by id
+        partition by id, file_handle_id
         order by change_timestamp desc, snapshot_timestamp desc
     ) = 1
 ), project_latest as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
     join
         projects
-        on node_latest_before_2025_08_01.project_id = projects.project_id
+        on node_latest_before_date_anchor.project_id = projects.project_id
     WHERE
         NOT (
             CHANGE_TYPE = 'DELETE' OR
@@ -448,18 +994,12 @@ with get_view_in_time as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb,
-    (
-        select
-            SUM(CASE WHEN project_latest.annotations:annotations != {} and is_public THEN 1 ELSE 0 END) / count(*)
-        from
-            project_latest
-    ) as percent_annotated
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
-// dHealth
+// CCKP percent annotated and public count
 with get_view_in_time as (
     // Get the view of the project as of a certain date.
     select
@@ -467,23 +1007,23 @@ with get_view_in_time as (
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        id = 27210848 and
-        modified_on < DATE('2025-08-01')
+        id = 69808225 and
+        modified_on < $PORTAL_DATE_ANCHOR
     order by modified_on desc LIMIT 1
 ), projects as (
     select
-        cast(scopes.value as integer) as project_id
+        distinct cast(scopes.value as integer) as project_id
     from
         get_view_in_time,
         lateral flatten(input => get_view_in_time.scope_ids) scopes
-), node_latest_before_2025_08_01 as (
+), node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
         partition by id
@@ -493,10 +1033,108 @@ with get_view_in_time as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
     join
         projects
-        on node_latest_before_2025_08_01.project_id = projects.project_id
+        on node_latest_before_date_anchor.project_id = projects.project_id
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+select
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
+
+// unique data downloaders 1/1/2022 - date_anchor
+with get_view_in_time as (
+    // Get the view of the project as of a certain date.
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        id = 69808225 and
+        modified_on < $PORTAL_DATE_ANCHOR
+    order by modified_on desc LIMIT 1
+    -- The view was created on 09/12/2025, but the projects within this project view were created before 2025
+), projects as (
+    select
+        distinct cast(scopes.value as integer) as project_id
+    from
+        get_view_in_time,
+        lateral flatten(input => get_view_in_time.scope_ids) scopes
+)
+select
+    count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+join
+    projects on
+    projects.project_id = objectdownload_event.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
+where
+    association_object_id is not null and
+    -- association_object_type is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR;
+
+// dHealth
+// data volume
+with get_view_in_time as (
+    // Get the view of the project as of a certain date.
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        id = 21994970 and
+        modified_on < $PORTAL_DATE_ANCHOR
+    order by modified_on desc LIMIT 1
+), projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        get_view_in_time,
+        lateral flatten(input => get_view_in_time.scope_ids) scopes
+), node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    join
+        projects
+        on node_latest_before_date_anchor.project_id = projects.project_id
     WHERE
         NOT (
             CHANGE_TYPE = 'DELETE' OR
@@ -518,25 +1156,36 @@ with get_view_in_time as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb,
-    (
-        select
-            SUM(CASE WHEN project_latest.annotations:annotations != {} and is_public THEN 1 ELSE 0 END) / count(*)
-        from
-            project_latest
-    ) as percent_annotated
+    ROUND(sum(max_file_size) / power(10, 9), 2) as size_in_gb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9), 2) AS public_size_gb
 from
     file_stats;
-// ARK
-with node_latest_before_2025_08_01 as (
+
+// dHealth percent annotated and public count
+with get_view_in_time as (
+    // Get the view of the project as of a certain date.
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        id = 21994970 and
+        modified_on < $PORTAL_DATE_ANCHOR
+    order by modified_on desc LIMIT 1
+), projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        get_view_in_time,
+        lateral flatten(input => get_view_in_time.scope_ids) scopes
+), node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
         partition by id
@@ -546,7 +1195,88 @@ with node_latest_before_2025_08_01 as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
+    join
+        projects
+        on node_latest_before_date_anchor.project_id = projects.project_id
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        )
+)
+select
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
+
+// unique data downloaders 1/1/2022 - date_anchor
+with get_view_in_time as (
+    // Get the view of the project as of a certain date.
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        id = 21994970 and
+        modified_on < $PORTAL_DATE_ANCHOR
+    order by modified_on desc LIMIT 1
+), projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        get_view_in_time,
+        lateral flatten(input => get_view_in_time.scope_ids) scopes
+)
+select
+    count(distinct user_id),
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+join
+    projects on
+    projects.project_id = objectdownload_event.project_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
+where
+    association_object_id is not null and
+    -- association_object_type is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR;
+
+// ARK
+// data volume
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
     WHERE
         NOT (
             CHANGE_TYPE = 'DELETE' OR
@@ -571,26 +1301,20 @@ with node_latest_before_2025_08_01 as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb,
-    (
-        select
-            SUM(CASE WHEN project_latest.annotations:annotations != {} and is_public THEN 1 ELSE 0 END) / count(*)
-        from
-            project_latest
-    ) as percent_annotated
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
-// Project GENIE
-with node_latest_before_2025_08_01 as (
+// ARK percent annotated and public count
+with node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
         partition by id
@@ -600,7 +1324,71 @@ with node_latest_before_2025_08_01 as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        ) and
+        project_id in (
+            26710600
+        )
+)
+select
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
+
+// unique data downloaders 1/1/2022 - date_anchor
+select
+    count(distinct user_id) as number_of_unique_users,
+    count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
+where
+    association_object_id is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR and
+    project_id in (
+        26710600
+    );
+
+// Project GENIE
+// data volume
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
     WHERE
         NOT (
             CHANGE_TYPE = 'DELETE' OR
@@ -626,26 +1414,20 @@ with node_latest_before_2025_08_01 as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 9) as size_in_gb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9) AS public_size_gb,
-    (
-        select
-            SUM(CASE WHEN project_latest.annotations:annotations != {} and is_public THEN 1 ELSE 0 END) / count(*)
-        from
-            project_latest
-    ) as percent_annotated
+    ROUND(sum(max_file_size) / power(10, 9), 2) as size_in_gb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9), 2) AS public_size_gb
 from
     file_stats;
 
-// ELITE
-with node_latest_before_2025_08_01 as (
+// Project GENIE percent annotated and public count
+with node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        modified_on < date('2025-08-01') and
-        snapshot_date >= date('2025-08-01') - interval '30 days' and
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
         node_type = 'file'
     qualify row_number() over (
         partition by id
@@ -655,7 +1437,73 @@ with node_latest_before_2025_08_01 as (
     select
         *
     from
-        node_latest_before_2025_08_01
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        ) and
+        project_id in (
+            7222066,
+            27056172
+        )
+)
+select
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
+
+// unique data downloaders 1/1/2022 - date_anchor
+select
+    count(distinct user_id) as number_of_unique_users,
+    count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
+where
+    association_object_id is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR and
+    project_id in (
+        7222066,
+        27056172
+    );
+
+// ELITE
+// data volume
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
     WHERE
         NOT (
             CHANGE_TYPE = 'DELETE' OR
@@ -685,232 +1533,75 @@ with node_latest_before_2025_08_01 as (
         S3_URL, CONTENT_MD5, project_latest.is_public
 )
 select
-    sum(max_file_size) / power(10, 12) as size_in_tb,
-    SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12) AS public_size_tb,
-    (
-        select
-            SUM(CASE WHEN project_latest.annotations:annotations != {} and is_public THEN 1 ELSE 0 END) / count(*)
-        from
-            project_latest
-    ) as percent_annotated
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
 from
     file_stats;
 
-// 2.5.3 Portals
-// Table 4: unique data downloaders 1/1/2022 - 7/31/2025
-// ADTR
-select
-    count(distinct user_id),
-    min(record_date),
-    max(record_date)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-where
-    association_object_id is not null and
-    association_object_type = 'FileEntity' and
-    record_date < DATE('2025-08-01') and
-    project_id = 2580853;
-
-// NF-OSI
-with get_view_in_time as (
-    // Get the view of the project as of a certain date.
+// ELITE percent annotated and public count
+with node_latest_before_date_anchor as (
     select
         *
     from
         synapse_data_warehouse.synapse_event.node_event
     where
-        id = 52677631 and
-        modified_on < DATE('2025-08-01')
-    order by modified_on desc LIMIT 1
-), nf_projects as (
-    select
-        cast(scopes.value as integer) as project_id
-    from
-        get_view_in_time,
-        lateral flatten(input => get_view_in_time.scope_ids) scopes
-)
-select
-    count(distinct user_id),
-    min(record_date),
-    max(record_date)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-join
-    nf_projects on
-    nf_projects.project_id = objectdownload_event.project_id
-where
-    association_object_id is not null and
-    -- association_object_type is not null and
-    association_object_type = 'FileEntity' and
-    record_date < DATE('2025-08-01');
-
-// CCKP
-with get_view_in_time as (
-    // Get the view of the project as of a certain date.
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
     select
         *
     from
-        synapse_data_warehouse.synapse_event.node_event
-    where
-        id = 69808225 and
-        modified_on < DATE('2025-09-14')
-    order by modified_on desc LIMIT 1
-    -- The view was created on 09/12/2025, but the projects within this project view were created before 2025
-), projects as (
-    select
-        distinct cast(scopes.value as integer) as project_id
-    from
-        get_view_in_time,
-        lateral flatten(input => get_view_in_time.scope_ids) scopes
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        ) and
+        project_id in (
+            27229419,
+            52072575,
+            52072939,
+            52237024,
+            52642213,
+            53124793
+        )
 )
 select
-    projects.*, node_latest.name
-from
-    synapse_data_warehouse.synapse.node_latest
-right join
-    projects on
-    node_latest.id = projects.project_id;
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
 
-
-with get_view_in_time as (
-    // Get the view of the project as of a certain date.
-    select
-        *
-    from
-        synapse_data_warehouse.synapse_event.node_event
-    where
-        id = 69808225 and
-        modified_on < DATE('2025-09-14')
-    order by modified_on desc LIMIT 1
-    -- The view was created on 09/12/2025, but the projects within this project view were created before 2025
-), projects as (
-    select
-        distinct cast(scopes.value as integer) as project_id
-    from
-        get_view_in_time,
-        lateral flatten(input => get_view_in_time.scope_ids) scopes
-)
-select
-    count(distinct user_id),
-    min(record_date),
-    max(record_date)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-join
-    projects on
-    projects.project_id = objectdownload_event.project_id
-where
-    association_object_id is not null and
-    -- association_object_type is not null and
-    association_object_type = 'FileEntity' and
-    record_date < DATE('2025-08-01');
-
-// dHealth
-with get_view_in_time as (
-    // Get the view of the project as of a certain date.
-    select
-        *
-    from
-        synapse_data_warehouse.synapse_event.node_event
-    where
-        id = 27210848 and
-        modified_on < DATE('2025-08-01')
-    order by modified_on desc LIMIT 1
-)
-    select
-        cast(scopes.value as integer) as project_id
-    from
-        get_view_in_time,
-        lateral flatten(input => get_view_in_time.scope_ids) scopes;
-with get_view_in_time as (
-    // Get the view of the project as of a certain date.
-    select
-        *
-    from
-        synapse_data_warehouse.synapse_event.node_event
-    where
-        id = 21994970 and
-        modified_on < DATE('2025-08-01')
-    order by modified_on desc LIMIT 1
-), projects as (
-    select
-        cast(scopes.value as integer) as project_id
-    from
-        get_view_in_time,
-        lateral flatten(input => get_view_in_time.scope_ids) scopes
-)
-select
-    count(distinct user_id),
-    min(record_date),
-    max(record_date)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-join
-    projects on
-    projects.project_id = objectdownload_event.project_id
-where
-    association_object_id is not null and
-    -- association_object_type is not null and
-    association_object_type = 'FileEntity' and
-    record_date < DATE('2025-08-01');
-
-// ARK
+// unique data downloaders 1/1/2022 - date_anchor
 select
     count(distinct user_id) as number_of_unique_users,
     count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
     min(record_date),
     max(record_date)
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
 where
     association_object_id is not null and
     association_object_type = 'FileEntity' and
-    record_date < DATE('2025-08-01') and
-    project_id in (
-        26710600
-    );
-select
-    count(distinct user_id) as number_of_unique_users,
-    count(*) as number_of_downloads,
-    min(record_date),
-    max(record_date)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-where
-    association_object_id is not null and
-    association_object_type is not null and
-    record_date < DATE('2025-08-01') and
-    project_id in (
-        26710600
-    );
-// Project GENIE
-select
-    count(distinct user_id) as number_of_unique_users,
-    count(*) as number_of_downloads,
-    min(record_date),
-    max(record_date)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-where
-    association_object_id is not null and
-    association_object_type = 'FileEntity' and
-    record_date < DATE('2025-08-01') and
-    project_id in (
-        7222066,
-        27056172
-    );
-// ELITE
-select
-    count(distinct user_id) as number_of_unique_users,
-    count(*) as number_of_downloads,
-    min(record_date),
-    max(record_date)
-from
-    synapse_data_warehouse.synapse_event.objectdownload_event
-where
-    association_object_id is not null and
-    association_object_type = 'FileEntity' and
-    record_date < DATE('2025-08-01') and
+    record_date < $PORTAL_DATE_ANCHOR and
     project_id in (
         27229419,
         52072575,
@@ -919,3 +1610,369 @@ where
         52642213,
         53124793
     );
+
+// ALS knowledge portal
+// data volume
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id, file_handle_id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        ) and
+        project_id in (
+            64892175
+        )
+), file_stats as (
+    SELECT
+        CONCAT(BUCKET, '/', KEY) as S3_URL,
+        CONTENT_MD5,
+        project_latest.is_public,
+        max(file_latest.content_size) AS MAX_FILE_SIZE,
+    FROM
+        SYNAPSE_DATA_WAREHOUSE.SYNAPSE.FILE_LATEST
+    join
+        project_latest
+        on file_latest.id = project_latest.file_handle_id
+    GROUP BY
+        S3_URL, CONTENT_MD5, project_latest.is_public
+)
+select
+    ROUND(sum(max_file_size) / power(10, 12), 2) as size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_tb
+from
+    file_stats;
+
+// ALS knowledge portal percent annotated and public count
+with node_latest_before_date_anchor as (
+    select
+        *
+    from
+        synapse_data_warehouse.synapse_event.node_event
+    where
+        modified_on < $PORTAL_DATE_ANCHOR and
+        snapshot_date >= $PORTAL_DATE_ANCHOR - interval '30 days' and
+        node_type = 'file'
+    qualify row_number() over (
+        partition by id
+        order by change_timestamp desc, snapshot_timestamp desc
+    ) = 1
+), project_latest as (
+    select
+        *
+    from
+        node_latest_before_date_anchor
+    WHERE
+        NOT (
+            CHANGE_TYPE = 'DELETE' OR
+            BENEFACTOR_ID = '1681355' OR
+            PARENT_ID = '1681355'
+        ) and
+        project_id in (
+            64892175
+        )
+)
+select
+    ROUND((100.0 * SUM(
+        CASE
+            WHEN project_latest.annotations:annotations != {} AND is_public
+            THEN 1
+            ELSE 0
+        END
+    )
+    / NULLIF(SUM(CASE WHEN is_public THEN 1 ELSE 0 END), 0)
+    ), 2) as percent_annotated,
+    count_if(is_public) as public_count
+FROM
+    project_latest;
+
+// unique data downloaders 1/1/2022 - date_anchor
+select
+    count(distinct user_id) as number_of_unique_users,
+    count(*) as number_of_downloads,
+    ROUND(sum(file_latest.content_size) / power(10, 12), 2) as size_in_tb,
+    min(record_date),
+    max(record_date)
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    file_latest.id = objectdownload_event.file_handle_id
+where
+    association_object_id is not null and
+    association_object_type = 'FileEntity' and
+    record_date < $PORTAL_DATE_ANCHOR and
+    project_id in (
+        64892175
+    );
+
+// 4.3 Economics of reuse
+// UKB data users and volume Nov 1, 2023 - Nov 30, 2023
+
+SELECT
+    count(distinct user_id) as unique_users,
+    SUM(file_latest.content_size) / POWER(10, 12) AS size_in_tb,
+
+    -- Lower-bound estimate: $0.05 / GiB
+    SUM(file_latest.content_size) / POWER(2, 30) * 0.05 AS lower_bound_egress_cost_usd,
+
+    -- Upper-bound estimate: $0.09 / GiB
+    SUM(file_latest.content_size) / POWER(2, 30) * 0.09 AS upper_bound_egress_cost_usd
+
+FROM
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest
+    ON objectdownload_event.file_handle_id = file_latest.id
+WHERE
+    project_id = 51364943
+    AND record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
+
+// UKB data users and volume 2024
+
+select
+    count(distinct user_id) as unique_users,
+    sum(file_latest.content_size) / power(10, 12) as size_in_tb,
+    -- Lower-bound estimate: $0.05 / GB
+    SUM(file_latest.content_size) / POWER(2, 30) * 0.05 AS lower_bound_egress_cost_usd,
+
+    -- Upper-bound estimate: $0.09 / GB
+    SUM(file_latest.content_size) / POWER(2, 30) * 0.09 AS upper_bound_egress_cost_usd
+from
+    synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest
+    on objectdownload_event.file_handle_id = file_latest.id
+where
+    project_id = 51364943 and
+    record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
+
+// data access submission volume 2025 vs 2026
+with s as (
+    select submitted_on
+    from sage.governance.data_access_submission_dashboard
+    where access_requirement_id in (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+    )
+),
+w as (
+    select 'Calendar year (2026 partial)' as comparison,
+           count_if(year(submitted_on) = 2025) as y2025,
+           count_if(year(submitted_on) = 2026) as y2026
+    from s
+    union all
+    select 'Same period, Dec-04 previous year - Dec 3',
+           count_if(submitted_on >= '2024-12-04' and submitted_on < '2025-12-04'),
+           count_if(submitted_on >= '2025-12-04' and submitted_on < '2026-12-04')
+    from s
+)
+select comparison, y2025, y2026,
+       round((y2026 - y2025) / nullif(y2025, 0) * 100, 1) as pct_change
+from w;
+
+// average review time
+-- Past 12 months from the daily aggregate, 18 ARs.
+-- Event-dated: received = submitted in period; approved/rejected/reviewed = decided in period.
+select
+    sum(received_count) as received,
+    sum(reviewed_count) as reviewed,
+    sum(approved_count) as approved,
+    sum(rejected_count) as rejected,
+    sum(cancelled_count) as cancelled,
+    round(sum(sum_weekdays_to_review) / nullif(sum(reviewed_count), 0), 2) as avg_weekdays_to_review,
+    round(sum(sum_attempts_to_approval) / nullif(sum(approved_count), 0), 2) as avg_attempts_per_approval,
+    max(max_attempt) as max_attempt
+from synapse_data_warehouse.synapse_aggregate.data_access_submission_aggregate
+where agg_period = 'DAILY'
+  and agg_period_start >= '2025-12-04' and agg_period_start < '2026-12-04'
+  and agg_access_requirement_id in (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+  );
+
+// 5. Community as the engine of sustainability
+
+// Challenges
+select
+    challenge.id,
+    node_latest.name,
+    node_latest.id as project_id,
+    node_latest.created_by as project_created_by,
+    node_latest.created_on as project_created_on,
+    node_latest.is_public,
+    challenge.team_id as challenge_team_id,
+    count(distinct teammember_latest.member_id) as challenge_team_member_count
+from
+    synapse_data_warehouse.rds_raw.challenge
+LEFT JOIN
+    synapse_data_warehouse.synapse.node_latest on
+    challenge.project_id = node_latest.id
+-- LEFT JOIN
+--     synapse_data_warehouse.rds_raw.challenge_team on
+--     challenge.id = challenge_team.challenge_id
+LEFT JOIN
+    synapse_data_warehouse.synapse.teammember_latest on
+    challenge.team_id = teammember_latest.team_id
+WHERE
+    node_latest.created_on < $DATE_ANCHOR and
+    node_latest.project_id not in (
+        3240921,  -- Challenge Widget Testing
+        22106184, -- workflow-test-data
+        12972533, -- new project with no wiki
+        53638793, -- Synapse Forms Trial Project
+        26004216, -- Adam's Cool Project
+        36261451, -- SynapseTest
+        58896701, -- Sample Writeup
+        51565244, -- GenUI Demo Project
+        46941974, -- shiny-icarus-test
+        23567475, -- Nick's Test Project
+        7437341,  -- P-CHALLENGE-SMOKE-TEST
+        64598014, -- my new challenge project
+        22862936, -- robert-foo
+        4958045,  -- psmokeChallengeProject1
+        65460713, -- hello_world_v0
+        25005636, -- demo-challenge
+        52941681, -- Challenge Portal Wiki Template
+        18058986, -- DREAM Challenge Wiki Template 2.0
+        51317219, -- DPE-testing
+        12061595, -- Learn to Use Challenges
+        4990358,  -- Dark side of the moon
+        2775243,  -- A Fancy Project - Foo Bar
+        61807396, -- Dream Challenge-dgu_aibio
+        50559332, -- Raghava_TB
+        25920979, -- synapse-cavatica
+        5644795,  -- Digital Mammography Dry Run
+        50559333, -- Raghava_Heart
+        6044646,  -- DRY RUN DREAM11 - ENCODE-DREAM in vivo Transcription Factor Binding Site Prediction Challenge
+        49398467, -- NLP-DREAM-PROV
+        51498253, -- GenUI Project
+        61833575, -- BraTS 2024 - SPARK_Himalaya
+        68328091, -- Brats2025 - Task1 - XCS
+        52247952, -- BraTS2023_SPARK_GBEWAA
+        7124090,  -- KimsChallenge
+        61985619, -- MIDI-B 2024 - IBIS
+        61682977, -- PEGS - The312
+        62660079, -- MIDI-B 2024 ESI
+        61987594, -- LISA 2024 - wooks
+        36479617, -- Preterm Birth Prediction- Vaginal Microbiome MSB
+        36697515, -- Critical Assessment of Functional Annotation 5
+        3851543,  -- Biodalliance integration
+        21990734, -- IBM Orchestrator
+        53708126,  -- Brain TumorS (BraTS) Challenges
+        18077826  -- Grand Challenges
+    ) and
+    node_latest.name not ilike '%test%'
+GROUP BY
+    1,2,3,4,5,6,7
+    HAVING (count(distinct teammember_latest.member_id) > 2 OR node_latest.is_public);
+
+
+// use this view to pull synapse specific challenges and query for usage
+// count of sage specific challenge project(s) before the date anchor
+with sage_challenge_projects as (
+    select
+        cast(scopes.value as integer) as project_id
+    from
+        synapse_data_warehouse.synapse.node_latest,
+        lateral flatten(input => node_latest.scope_ids) scopes
+    where
+        node_latest.id = 78862759
+)
+SELECT
+    distinct sage_challenge_projects.project_id
+FROM
+    sage_challenge_projects
+JOIN
+    synapse_data_warehouse.synapse.node_latest
+    on sage_challenge_projects.project_id = node_latest.id
+WHERE
+    node_latest.created_on < $DATE_ANCHOR;
+
+// participants, scored, threads
+SET CHALLENGE_DATE_ANCHOR = DATE('2026-12-01');
+
+WITH projects AS (
+    SELECT DISTINCT CAST(s.value AS INTEGER) AS project_id
+    FROM synapse_data_warehouse.synapse.node_latest AS n,
+         LATERAL FLATTEN(INPUT => n.scope_ids) AS s
+    WHERE n.id = 78862759
+),
+p AS (
+    SELECT pr.project_id
+    FROM projects AS pr
+    JOIN synapse_data_warehouse.synapse.node_latest AS n
+        ON n.id = pr.project_id
+    WHERE n.created_on < $DATE_ANCHOR
+),
+participants AS (
+    SELECT
+        c.project_id,
+        COUNT(DISTINCT gm.member_id) AS n
+    FROM synapse_data_warehouse.rds_landing.challenge AS c
+    JOIN synapse_data_warehouse.rds_landing.group_members AS gm
+        ON gm.group_id = c.team_id
+        AND gm.snapshot_date = c.snapshot_date
+    WHERE c.snapshot_date = $CHALLENGE_DATE_ANCHOR
+    GROUP BY c.project_id
+),
+subs AS (
+    SELECT
+        e.content_source AS project_id,
+        COUNT(DISTINCT es.id) AS n
+    FROM synapse_data_warehouse.rds_landing.evaluation AS e
+    JOIN synapse_data_warehouse.rds_landing.evaluation_submission AS es
+        ON es.evaluation_id = e.id
+        AND es.snapshot_date = e.snapshot_date
+    JOIN synapse_data_warehouse.rds_landing.evaluation_submission_status AS ss
+        ON ss.id = es.id
+        AND ss.snapshot_date = es.snapshot_date
+    WHERE e.snapshot_date = $CHALLENGE_DATE_ANCHOR
+        AND ss.status = 2  -- SCORED
+        AND TO_TIMESTAMP_NTZ(es.created_on, 3) < $DATE_ANCHOR
+    GROUP BY e.content_source
+),
+threads AS (
+    SELECT
+        f.object_id AS project_id,
+        COUNT(DISTINCT t.id) AS n
+    FROM synapse_data_warehouse.rds_landing.forum AS f
+    JOIN synapse_data_warehouse.rds_landing.discussion_thread AS t
+        ON t.forum_id = f.id
+        AND t.snapshot_date = f.snapshot_date
+    WHERE f.snapshot_date = $CHALLENGE_DATE_ANCHOR
+        AND NOT t.is_deleted
+        AND t.created_on < $DATE_ANCHOR
+    GROUP BY f.object_id
+)
+SELECT
+    COUNT(*) AS n_projects,
+    COUNT(pa.n) AS n_with_participant_team,
+    ROUND(AVG(pa.n)) AS avg_participants,
+    MEDIAN(pa.n) AS median_participants,
+    MAX(pa.n) AS max_participants,
+    SUM(su.n) AS scored_submissions,
+    SUM(th.n) AS threads
+FROM p
+LEFT JOIN participants AS pa ON pa.project_id = p.project_id
+LEFT JOIN subs AS su ON su.project_id = p.project_id
+LEFT JOIN threads AS th ON th.project_id = p.project_id;
