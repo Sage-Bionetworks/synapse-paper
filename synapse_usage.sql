@@ -123,9 +123,13 @@ select
     count(*) as number_of_downloads,
     count(distinct association_object_id) as number_of_file_entities,
     count(distinct user_id) as number_of_unique_users,
+    sum(file_latest.content_size) / power(10, 15) as size_in_pb,
     number_of_downloads/365 as avg_downloads_per_day
 from
     synapse_data_warehouse.synapse_event.objectdownload_event
+LEFT JOIN
+    synapse_data_warehouse.synapse.file_latest ON
+    objectdownload_event.file_handle_id = file_latest.id
 where
     YEAR(record_date)= $YEAR_ANCHOR and
     association_object_id is not null and
@@ -191,6 +195,50 @@ select
     SUM(CASE WHEN is_public and is_restricted THEN 1 ELSE 0 END) AS num_public_and_clickwrap,
 from
     all_non_deleted_nodes_before_date;
+
+// adding percentages
+WITH node_latest_before_date_anchor AS (
+    SELECT *
+    FROM synapse_data_warehouse.synapse_event.node_event
+    WHERE modified_on <= $DATE_ANCHOR
+      AND snapshot_date >= $DATE_ANCHOR - INTERVAL '30 days'
+      AND node_type = 'file'
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY id
+        ORDER BY change_timestamp DESC, snapshot_timestamp DESC
+    ) = 1
+),
+all_non_deleted_nodes_before_date AS (
+    SELECT *
+    FROM node_latest_before_date_anchor
+    WHERE NOT (
+        change_type = 'DELETE'
+        OR benefactor_id = '1681355'
+        OR parent_id = '1681355'
+    )
+),
+counts AS (
+    SELECT
+        COUNT(*) AS total_files,
+        SUM(CASE WHEN is_public THEN 1 ELSE 0 END) AS num_public_files,
+        SUM(CASE WHEN is_public AND is_controlled AND NOT is_restricted
+                 THEN 1 ELSE 0 END) AS num_public_and_only_controlled,
+        SUM(CASE WHEN is_public AND is_restricted AND is_controlled
+                 THEN 1 ELSE 0 END) AS num_public_and_controlled_and_clickwrap,
+        SUM(CASE WHEN is_public AND is_controlled
+                 THEN 1 ELSE 0 END) AS num_public_and_controlled,
+    FROM all_non_deleted_nodes_before_date
+)
+SELECT
+    counts.*,
+    ROUND(100.0 * num_public_and_controlled
+        / NULLIF(num_public_files, 0), 1) AS pct_num_public_and_controlled,
+    ROUND(100.0 * num_public_and_controlled_and_clickwrap
+        / NULLIF(num_public_and_controlled, 0), 1) AS pct_public_or_controlled_clickwrap,
+    ROUND(100.0 * num_public_and_only_controlled
+        / NULLIF(num_public_and_controlled, 0), 1)
+        AS pct_public_or_controlled_controlled
+FROM counts;
 
 // Number of open data nodes 
 with node_latest_before_date_anchor as (
