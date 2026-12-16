@@ -309,36 +309,62 @@ where
         9605700
     );
 
-// State of each data access request at the date anchor, based on its last reviewed submission
-WITH s AS (
-    SELECT data_access_request_id, data_access_submission_id, reviewed_on, submission_status
-    FROM sage.governance.data_access_submission_dashboard
-    WHERE access_requirement_id IN (
-        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
-        9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
-        9605444, 9605700)
-      -- only submissions with a review decision made on or before the anchor
-      AND submission_status IN ('Approved', 'Rejected')
-      AND reviewed_on < DATEADD(day, 1, $DATE_ANCHOR::DATE)
-    -- most recently reviewed submission per request
-    QUALIFY ROW_NUMBER() OVER (PARTITION BY data_access_request_id
-                               ORDER BY reviewed_on DESC, data_access_submission_id DESC) = 1
-)
-SELECT COALESCE(submission_status, 'Total') AS state,
-       COUNT(*) AS requests,
-       ROUND(100 * requests / SUM(requests) OVER (PARTITION BY GROUPING(submission_status)), 1) AS pct
-FROM s
-GROUP BY GROUPING SETS ((submission_status), ())
-ORDER BY requests DESC;
-
 // count of distinct requests submitted before anchor
-SELECT COUNT(DISTINCT data_access_request_id) AS requests
-FROM sage.governance.data_access_submission_dashboard
-WHERE access_requirement_id IN (
-    9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
-    9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
-    9605444, 9605700)
-  AND submitted_on < DATEADD(day, 1, $DATE_ANCHOR::DATE);
+-- SELECT COUNT(DISTINCT data_access_request_id) AS requests
+-- FROM sage.governance.data_access_submission_dashboard
+-- WHERE access_requirement_id IN (
+--     9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+--     9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+--     9605444, 9605700)
+--   AND submitted_on < DATEADD(day, 1, $DATE_ANCHOR::DATE);
+
+-- // State of each data access request at the date anchor, based on its last reviewed submission
+-- WITH s AS (
+--     SELECT data_access_request_id, data_access_submission_id, reviewed_on, submission_status
+--     FROM sage.governance.data_access_submission_dashboard
+--     WHERE access_requirement_id IN (
+--         9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508, 9605435, 9605422,
+--         9605255, 9605240, 9606270, 9606268, 9606115, 9605543, 9605351,
+--         9605444, 9605700)
+--       -- only submissions with a review decision made on or before the anchor
+--     --   AND submission_status IN ('Approved', 'Rejected')
+--       AND reviewed_on < DATEADD(day, 1, $DATE_ANCHOR::DATE)
+--     -- most recently reviewed submission per request
+--     QUALIFY ROW_NUMBER() OVER (PARTITION BY data_access_request_id
+--                                ORDER BY reviewed_on DESC, data_access_submission_id DESC) = 1
+-- )
+-- SELECT COALESCE(submission_status, 'Total') AS state,
+--        COUNT(*) AS requests,
+--        ROUND(100 * requests / SUM(requests) OVER (PARTITION BY GROUPING(submission_status)), 1) AS pct
+-- FROM s
+-- GROUP BY GROUPING SETS ((submission_status), ())
+-- ORDER BY requests DESC;
+
+-- WITH requests AS (
+--     SELECT
+--         data_access_request_id,
+--         MAX(IFF(attempt = 1 AND submission_status = 'Rejected', 1, 0))
+--             AS initially_rejected,
+--         MAX(IFF(attempt > 1 AND submission_status = 'Approved', 1, 0))
+--             AS subsequently_approved
+--     FROM sage.governance.data_access_submission_dashboard
+--     WHERE access_requirement_id IN (
+--         9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+--         9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+--         9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+--     )
+--       AND reviewed_on < DATEADD(day, 1, $DATE_ANCHOR::DATE)
+--     GROUP BY data_access_request_id
+-- )
+-- SELECT
+--     COUNT(*) AS initially_rejected_requests,
+--     SUM(subsequently_approved) AS eventually_approved,
+--     COUNT(*) - SUM(subsequently_approved) AS never_approved,
+--     ROUND(100 * SUM(subsequently_approved) / COUNT(*), 1)
+--         AS pct_eventually_approved
+-- FROM requests
+-- WHERE initially_rejected = 1;
+
 
 // Get count of data access submissions reviewed prior to the date anchor
 WITH t AS (
@@ -361,6 +387,75 @@ SELECT received, approved, rejected, cancelled,
        ROUND(100 * cancelled / NULLIF(received, 0), 1) AS pct_cancelled,
        ROUND(100 * (received - approved - rejected - cancelled) / NULLIF(received, 0), 1) AS pct_pending
 FROM t;
+
+// Get submission cycle counts
+WITH submissions AS (
+    SELECT
+        data_access_request_id,
+        data_access_submission_id,
+        attempt,
+        submission_status,
+        reviewed_on,
+        submitted_on
+    FROM sage.governance.data_access_submission_dashboard
+    WHERE access_requirement_id IN (
+        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+    )
+),
+cancelled AS (
+    SELECT COUNT(*) AS cancelled_submissions
+    FROM submissions
+    WHERE submission_status = 'Cancelled' and submitted_on < DATEADD(day, 1, $DATE_ANCHOR::DATE)
+),
+reviewed_submissions AS (
+    SELECT
+        *,
+        SUM(IFF(attempt = 1, 1, 0)) OVER (
+            PARTITION BY data_access_request_id
+            ORDER BY reviewed_on, data_access_submission_id
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ) AS submission_cycle
+    FROM submissions
+    WHERE submission_status IN ('Approved', 'Rejected')
+      AND reviewed_on < DATEADD(day, 1, $DATE_ANCHOR::DATE)
+),
+request_cycles AS (
+    SELECT
+        data_access_request_id,
+        submission_cycle,
+        FIRST_VALUE(submission_status) OVER (
+            PARTITION BY data_access_request_id, submission_cycle
+            ORDER BY reviewed_on, data_access_submission_id
+        ) AS initial_status,
+        submission_status AS final_status,
+        attempt AS final_attempt
+    FROM reviewed_submissions
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY data_access_request_id, submission_cycle
+        ORDER BY reviewed_on DESC, data_access_submission_id DESC
+    ) = 1
+)
+SELECT
+    COUNT(*) AS total_cycles,
+    (SELECT cancelled_submissions FROM cancelled) AS cancelled_submissions,
+    COUNT_IF(final_status = 'Approved') AS approved_cycles,
+    COUNT_IF(final_status = 'Rejected') AS rejected_cycles,
+    COUNT_IF(initial_status = 'Approved') AS initially_approved,
+    COUNT_IF(initial_status = 'Rejected') AS initially_rejected,
+    COUNT_IF(
+        initial_status = 'Rejected'
+        AND final_status = 'Approved'
+    ) AS rejected_then_approved,
+    COUNT_IF(
+        initial_status = 'Rejected'
+        AND final_status = 'Rejected'
+    ) AS remained_rejected,
+    ROUND(
+        100 * rejected_then_approved / NULLIF(initially_rejected, 0), 1
+    ) AS pct_rejected_then_approved
+FROM request_cycles;
 
 // Extract rejection rate status
 // The results of this was handed off to do LLM analysis of rejection reasons
@@ -398,115 +493,6 @@ WHERE
         9605700
     );
 
-// delegated governance (and determinng how many production ARs there are)
-// Projects that have AR's associated to them
-WITH delegated_ars AS (
-    SELECT
-        DISTINCT accessrequirement_latest.id,
-            accessrequirement_latest.name,
-            COALESCE(userprofile_latest.user_name, team_latest.name) AS user_or_team_name,
-            accessrequirement_latest.created_on,
-            accessrequirement_latest.subjects_ids
-    FROM
-        synapse_data_warehouse.synapse.acl_latest
-    JOIN
-        synapse_data_warehouse.synapse.accessrequirement_latest
-        ON acl_latest.owner_id = accessrequirement_latest.id
-    LEFT JOIN
-        synapse_data_warehouse.synapse.userprofile_latest ON
-        acl_latest.principal_id = userprofile_latest.id
-    LEFT JOIN
-        synapse_data_warehouse.synapse.team_latest ON
-        acl_latest.principal_id = team_latest.id
-    WHERE
-        acl_latest.owner_type = 'ACCESS_REQUIREMENT'
-        AND ARRAY_CONTAINS('REVIEW_SUBMISSIONS'::VARIANT, acl_latest.access_type)
-        AND acl_latest.principal_id NOT IN (
-            464532, --ACT Team
-            3454756 --Testingtoday: Natosha's test user
-        )
-        AND accessrequirement_latest.name NOT ILIKE '%test%'
-        AND accessrequirement_latest.name NOT ILIKE '%demo%'
-        AND accessrequirement_latest.name NOT ILIKE '%chili crisp%'
-        AND accessrequirement_latest.id NOT IN (
-            9605981, -- File-Specific AR
-            9606051, -- Controlled-Access Star Map
-            9606256, -- Controlled requirement for reg training
-            9606148, -- Sample Managed Access Requirement
-            9605226, -- NPH Biopsy Project Mock-up
-            9606741, -- HABS Managed AR v.2 - Canceled
-            9606402, -- AR Bypass for Team Jo
-            9606422, -- A4 LEARN - Pilot Managed AR
-            9605991, -- Schematics
-            9606630, -- Non Team Lupus Skin
-            9606899, -- CLASSIC - Breast Cancer Study (this is a Test)
-            9606856, -- 9606856
-            9605659, -- MTB Construct Validation
-            9605659, -- Schematics
-            9606912, -- CLASSIC_NCSU-ADRD
-            9606285 -- Gamma Folder Managed AR
-        )
-), flatten_ars_with_entities AS (
-    SELECT
-        delegated_ars.id AS access_requirement_id,
-        delegated_ars.name AS access_requirement_name,
-        delegated_ars.user_or_team_name AS delegated_governance_user_or_team_name,
-        delegated_ars.created_on AS access_requirement_created_on,
-        subject.value:id::STRING AS entity_id,
-        node_latest.name AS entity_name,
-        node_latest.node_type AS entity_type,
-        node_latest.project_id as entity_project_id,
-        -- IFF(challenge.id IS NOT NULL, TRUE, FALSE) AS is_challenge_project
-    FROM
-        delegated_ars,
-        LATERAL FLATTEN(INPUT => delegated_ars.subjects_ids) AS subject
-    JOIN
-        synapse_data_warehouse.synapse.node_latest
-        ON REGEXP_REPLACE(entity_id, '^syn', '') = node_latest.id
-    WHERE
-        access_requirement_created_on < $DATE_ANCHOR
-)
-SELECT
-    flatten_ars_with_entities.*,
-    node_latest.name as entity_project_name,
-    challenge.id as challenge_id,
-FROM
-    flatten_ars_with_entities
-LEFT JOIN
-    synapse_data_warehouse.rds_raw.challenge ON
-    flatten_ars_with_entities.entity_project_id = challenge.project_id
-LEFT JOIN
-    synapse_data_warehouse.synapse.node_latest ON
-    flatten_ars_with_entities.entity_project_id = node_latest.id
-ORDER BY
-    access_requirement_id ASC;
-
-
-// delegated governance statistics
-SELECT
-    COALESCE(TO_VARCHAR(agg_access_requirement_id), 'TOTAL') AS access_requirement_id,
-    SUM(received_count)  AS received,
-    SUM(approved_count)  AS approved,
-    SUM(rejected_count)  AS rejected,
-    SUM(cancelled_count) AS cancelled,
-    ROUND(SUM(approved_count) / NULLIF(SUM(rejected_count), 0), 1) AS approvals_per_rejection
-FROM synapse_data_warehouse.synapse_aggregate.DATA_ACCESS_SUBMISSION_AGGREGATE
-WHERE agg_period = 'DAILY'
-    AND agg_period_start <= $DATE_ANCHOR
-    AND agg_access_requirement_id IN (
-        9604916,  -- AstraZeneca AR
-        9606040,  -- DiaTrend - Advanced Diabetes Technology
-        9606090,  -- PU.1 Data Use Statement
-        9606180,  -- ALS FTD Single Nuclei Sequencing
-        9606310,  -- Methuselah KYC
-        9606412,  -- high dimensional immunophenotyping
-        9606433,  -- A4 LEARN - Production Managed AR
-        9606614,  -- NF Cutaneous Neurofibroma Data Resource
-        9606621,  -- HABS Managed AR
-        9606645   -- GENIE Access Requirement_external link
-    )
-    GROUP BY ROLLUP (agg_access_requirement_id)
-    ORDER BY GROUPING(agg_access_requirement_id), agg_access_requirement_id;
 
 // Annual rewnewals and updates + users
 -- WITH changes AS (                  -- one row per person per approved change
@@ -540,90 +526,80 @@ WHERE agg_period = 'DAILY'
 --     COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
 -- FROM changes;
 
-WITH changes AS (                  -- one row per person per approved change
-    SELECT c.data_access_submission_id,
-           c.accessor_id,
-           c.accessor_change_type,
-           c.access_requirement_id,
-           c.access_requirement_version,
-           c.change_established_on,
-           c.access_expires_on,
-           s.created_by,                       -- the requester
-           s.submission_type
-    FROM synapse_data_warehouse.synapse_event.ACCESSOR_CHANGE_EVENT c
-    JOIN synapse_data_warehouse.synapse_event.DATA_ACCESS_SUBMISSION_EVENT s
-      USING (data_access_submission_id)
-    WHERE s.submission_type IN ('Annual Renewal', 'Update')
-      AND c.change_established_on < DATEADD(day, 1, $DATE_ANCHOR::DATE) -- when the submission was approved
-      AND c.access_requirement_id IN (
-        9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508,
-        9605435, 9605422, 9605255, 9605240, 9606270, 9606268, 9606115,
-        9605543, 9605351, 9606506, 9606091, 9605444, 9605700,
-        9604916,  -- AstraZeneca AR
-        9606040,  -- DiaTrend - Advanced Diabetes Technology
-        9606090,  -- PU.1 Data Use Statement
-        9606180,  -- ALS FTD Single Nuclei Sequencing
-        9606310,  -- Methuselah KYC
-        9606412,  -- high dimensional immunophenotyping
-        9606433,  -- A4 LEARN - Production Managed AR
-        9606614,  -- NF Cutaneous Neurofibroma Data Resource
-        9606621,  -- HABS Managed AR
-        9606645   -- GENIE Access Requirement_external link
-    )
-), per_request AS (
-    SELECT data_access_submission_id, created_by, COUNT(DISTINCT accessor_id) AS n_people
-    FROM changes GROUP BY 1, 2
-),
-per_requester AS (
-    SELECT created_by, MAX(n_people) AS max_people
-    FROM per_request GROUP BY 1
-)
-SELECT
-    (SELECT COUNT(*) FROM per_request)                  AS approved_requests,
-    (SELECT COUNT(*) FROM per_requester)                AS requesters,
-    COUNT(DISTINCT accessor_id)                         AS people_covered,
-    COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
-FROM changes;
+-- WITH changes AS (                  -- one row per person per approved change
+--     SELECT c.data_access_submission_id,
+--            c.accessor_id,
+--            c.accessor_change_type,
+--            c.access_requirement_id,
+--            c.access_requirement_version,
+--            c.change_established_on,
+--            c.access_expires_on,
+--            s.created_by,                       -- the requester
+--            s.submission_type
+--     FROM synapse_data_warehouse.synapse_event.ACCESSOR_CHANGE_EVENT c
+--     JOIN synapse_data_warehouse.synapse_event.DATA_ACCESS_SUBMISSION_EVENT s
+--       USING (data_access_submission_id)
+--     WHERE s.submission_type IN ('Annual Renewal', 'Update')
+--       AND c.change_established_on < DATEADD(day, 1, $DATE_ANCHOR::DATE) -- when the submission was approved
+--       AND c.access_requirement_id IN (
+--         9603055, 9605913, 9606644, 9606593, 9606557, 9606541, 9606508,
+--         9605435, 9605422, 9605255, 9605240, 9606270, 9606268, 9606115,
+--         9605543, 9605351, 9606506, 9606091, 9605444, 9605700,
+--     )
+-- ), per_request AS (
+--     SELECT data_access_submission_id, created_by, COUNT(DISTINCT accessor_id) AS n_people
+--     FROM changes GROUP BY 1, 2
+-- ),
+-- per_requester AS (
+--     SELECT created_by, MAX(n_people) AS max_people
+--     FROM per_request GROUP BY 1
+-- )
+-- SELECT
+--     (SELECT COUNT(*) FROM per_request)                  AS approved_requests,
+--     (SELECT COUNT(*) FROM per_requester)                AS requesters,
+--     COUNT(DISTINCT accessor_id)                         AS people_covered,
+--     COUNT(DISTINCT IFF(accessor_change_type = 'RENEW_ACCESS', accessor_id, NULL)) AS people_renewed,
+-- FROM changes;
 
-// was someone eventually approved
-with s as (
-    select *,
-           -- state of the submission at the cutoff: reviewed after the cutoff = still pending
-           iff(submission_status in ('Approved', 'Rejected')
-               and (reviewed_on is null or reviewed_on >= dateadd(day, 1, $DATE_ANCHOR::date)),
-               'Pending at cutoff', submission_status) as status_at_cutoff
-    from sage.governance.data_access_submission_dashboard
-    where access_requirement_id in (
-        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
-        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
-        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
-    )
-      and submitted_on < dateadd(day, 1, $DATE_ANCHOR::date)
-),
--- one row per submission: earliest approval (by the cutoff) of this or any later submission in the same request
-d as (
-    select
-        s.data_access_submission_id,
-        any_value(s.status_at_cutoff) as status,
-        any_value(s.submitted_on) as sub_on,
-        min(iff(l.submission_status = 'Approved'
-                and l.reviewed_on < dateadd(day, 1, $DATE_ANCHOR::date),
-                l.reviewed_on, null)) as appr_on
-    from s
-    left join s l
-        on l.data_access_request_id = s.data_access_request_id
-        and l.submitted_on >= s.submitted_on
-    group by s.data_access_submission_id
-)
-select
-    coalesce(status, 'all') as cohort,
-    count(*) as submissions,
-    round(submissions / sum(submissions) over (partition by grouping(status)) * 100, 1) as pct_of_all,
-    count(appr_on) as eventually_approved,
-    round(eventually_approved / submissions * 100, 1) as pct_eventually_approved
-from d
-group by grouping sets ((status), ())
-order by submissions desc;
+-- // was someone eventually approved
+-- with s as (
+--     select *,
+--            -- state of the submission at the cutoff: reviewed after the cutoff = still pending
+--            iff(submission_status in ('Approved', 'Rejected')
+--                and (reviewed_on is null or reviewed_on >= dateadd(day, 1, $DATE_ANCHOR::date)),
+--                'Pending at cutoff', submission_status) as status_at_cutoff
+--     from sage.governance.data_access_submission_dashboard
+--     where access_requirement_id in (
+--         9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+--         9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+--         9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+--     )
+--       and submitted_on < dateadd(day, 1, $DATE_ANCHOR::date)
+-- ),
+-- -- one row per submission: earliest approval (by the cutoff) of this or any later submission in the same request
+-- d as (
+--     select
+--         s.data_access_submission_id,
+--         any_value(s.status_at_cutoff) as status,
+--         any_value(s.submitted_on) as sub_on,
+--         min(iff(l.submission_status = 'Approved'
+--                 and l.reviewed_on < dateadd(day, 1, $DATE_ANCHOR::date),
+--                 l.reviewed_on, null)) as appr_on
+--     from s
+--     left join s l
+--         on l.data_access_request_id = s.data_access_request_id
+--         and l.submitted_on >= s.submitted_on
+--     group by s.data_access_submission_id
+-- )
+-- select
+--     coalesce(status, 'all') as cohort,
+--     count(*) as submissions,
+--     round(submissions / sum(submissions) over (partition by grouping(status)) * 100, 1) as pct_of_all,
+--     count(appr_on) as eventually_approved,
+--     round(eventually_approved / submissions * 100, 1) as pct_eventually_approved
+-- from d
+-- group by grouping sets ((status), ())
+-- order by submissions desc;
 
 
 // 4. FAIR in practice… and its hidden labor
@@ -1789,27 +1765,97 @@ select comparison, y2025, y2026,
        round((y2026 - y2025) / nullif(y2025, 0) * 100, 1) as pct_change
 from w;
 
+-- WITH cycles AS (
+--     SELECT submitted_on
+--     FROM sage.governance.data_access_submission_dashboard
+--     WHERE access_requirement_id IN (
+--         9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+--         9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+--         9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+--     )
+--       AND attempt = 1
+--       AND submission_status IN ('Approved', 'Rejected')
+-- ),
+-- comparison AS (
+--     SELECT
+--         COUNT_IF(
+--             submitted_on >= '2024-12-04'
+--             AND submitted_on < '2025-12-04'
+--         ) AS cycles_2025,
+--         COUNT_IF(
+--             submitted_on >= '2025-12-04'
+--             AND submitted_on < '2026-12-04'
+--         ) AS cycles_2026
+--     FROM cycles
+-- )
+-- SELECT
+--     cycles_2025,
+--     cycles_2026,
+--     cycles_2026 - cycles_2025 AS absolute_change,
+--     ROUND(
+--         100 * (cycles_2026 - cycles_2025) / NULLIF(cycles_2025, 0), 1
+--     ) AS pct_change
+-- FROM comparison;
 // average review time
 -- Past 12 months from the daily aggregate, 18 ARs.
 -- Event-dated: received = submitted in period; approved/rejected/reviewed = decided in period.
-select
-    sum(received_count) as received,
-    sum(reviewed_count) as reviewed,
-    sum(approved_count) as approved,
-    sum(rejected_count) as rejected,
-    sum(cancelled_count) as cancelled,
-    round(sum(sum_weekdays_to_review) / nullif(sum(reviewed_count), 0), 2) as avg_weekdays_to_review,
-    round(sum(sum_attempts_to_approval) / nullif(sum(approved_count), 0), 2) as avg_attempts_per_approval,
-    max(max_attempt) as max_attempt
-from synapse_data_warehouse.synapse_aggregate.data_access_submission_aggregate
-where agg_period = 'DAILY'
-  and agg_period_start >= '2025-12-04' and agg_period_start < '2026-12-04'
-  and agg_access_requirement_id in (
-        9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
-        9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
-        9606268, 9606115, 9605543, 9605351, 9605444, 9605700
-  );
+WITH aggregates AS (
+    SELECT
+        SUM(received_count) AS received,
+        SUM(reviewed_count) AS reviewed,
+        SUM(approved_count) AS approved,
+        SUM(rejected_count) AS rejected,
+        SUM(cancelled_count) AS cancelled,
+        ROUND(
+            SUM(sum_weekdays_to_review) / NULLIF(SUM(reviewed_count), 0), 2
+        ) AS avg_weekdays_to_review,
+        ROUND(
+            SUM(sum_attempts_to_approval) / NULLIF(SUM(approved_count), 0), 2
+        ) AS avg_attempts_per_approval,
+        MAX(max_attempt) AS max_attempt
+    FROM synapse_data_warehouse.synapse_aggregate.data_access_submission_aggregate
+    WHERE agg_period = 'DAILY'
+      AND agg_period_start >= '2025-12-04'
+      AND agg_period_start < '2026-12-04'
+      AND agg_access_requirement_id IN (
+          9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+          9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+          9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+      )
+),
+medians AS (
+    SELECT
+        MEDIAN(weekdays_to_review) AS median_weekdays_to_review,
+        MEDIAN(
+            IFF(submission_status = 'Approved', attempt, NULL)
+        ) AS median_attempts_per_approval
+    FROM sage.governance.data_access_submission_dashboard
+    WHERE reviewed_on >= '2025-12-04'
+      AND reviewed_on < '2026-12-04'
+      AND submission_status IN ('Approved', 'Rejected')
+      AND access_requirement_id IN (
+          9603055, 9605913, 9606644, 9606593, 9606557, 9606541,
+          9606508, 9605435, 9605422, 9605255, 9605240, 9606270,
+          9606268, 9606115, 9605543, 9605351, 9605444, 9605700
+      )
+)
+SELECT
+    received,
+    reviewed,
+    approved,
+    rejected,
+    cancelled,
+    avg_weekdays_to_review,
+    median_weekdays_to_review,
+    avg_attempts_per_approval,
+    median_attempts_per_approval,
+    max_attempt
+FROM aggregates
+CROSS JOIN medians;
 
+
+select *
+    from sage.governance.data_access_submission_dashboard;
 // 5. Community as the engine of sustainability
 
 // Challenges
