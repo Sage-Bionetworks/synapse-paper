@@ -260,7 +260,7 @@ FROM
 
 -- [3.1] Files marked as open data
 -- File entities as of the start of DATE_ANCHOR whose data type is OPEN_DATA.
--- Data types are read from the prod-595 RDS snapshot.
+-- Data types are read from rds_raw.data_type.
 WITH file_nodes_at_date_anchor AS (
     -- Latest row of each file entity before DATE_ANCHOR
     SELECT
