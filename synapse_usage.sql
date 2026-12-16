@@ -293,7 +293,7 @@ SELECT
     non_deleted_file_nodes.node_type,
     COUNT(*) AS number_of_open_data_files
 FROM
-    synapse_rds_snapshot.prod_595.data_type
+    synapse_data_warehouse.rds_raw.data_type
 JOIN
     non_deleted_file_nodes
     ON data_type.object_id = non_deleted_file_nodes.id
