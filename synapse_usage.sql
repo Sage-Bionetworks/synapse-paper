@@ -627,12 +627,12 @@ FROM
     portal_file_nodes;
 
 
--- [4.2, Table 4] ADTR: unique downloaders and volume downloaded (PB)
+-- [4.2, Table 4] ADTR: unique downloaders and volume downloaded (TB)
 -- Portal project: syn2580853
 SELECT
     COUNT(DISTINCT objectdownload_event.user_id) AS number_of_unique_users,
     COUNT(*) AS number_of_downloads,
-    ROUND(SUM(file_latest.content_size) / POWER(10, 15), 2) AS size_in_pb,
+    ROUND(SUM(file_latest.content_size) / POWER(10, 12), 2) AS size_in_tb,
     MIN(objectdownload_event.record_date) AS earliest_download_date,
     MAX(objectdownload_event.record_date) AS latest_download_date
 FROM
@@ -1010,7 +1010,7 @@ WHERE
     AND objectdownload_event.record_date < $PORTAL_DATE_ANCHOR;
 
 
--- [4.2, Table 4] dHealth: data volume (GB)
+-- [4.2, Table 4] dHealth: data volume (TB)
 -- Portal projects: scope of project view syn21994970
 WITH portal_view AS (
     -- The project view's latest row before PORTAL_DATE_ANCHOR
@@ -1081,8 +1081,8 @@ unique_portal_files AS (
         portal_file_versions.is_public
 )
 SELECT
-    ROUND(SUM(max_file_size) / POWER(10, 9), 2) AS size_in_gb,
-    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9), 2) AS public_size_in_gb
+    ROUND(SUM(max_file_size) / POWER(10, 12), 2) AS size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_in_tb
 FROM
     unique_portal_files;
 
@@ -1306,7 +1306,7 @@ WHERE
     AND objectdownload_event.project_id IN (26710600);
 
 
--- [4.2, Table 4] Project GENIE: data volume (GB)
+-- [4.2, Table 4] Project GENIE: data volume (TB)
 -- Portal projects: syn7222066, syn27056172
 WITH file_versions_at_portal_date_anchor AS (
     -- Latest row of each file version before PORTAL_DATE_ANCHOR
@@ -1355,8 +1355,8 @@ unique_portal_files AS (
         portal_file_versions.is_public
 )
 SELECT
-    ROUND(SUM(max_file_size) / POWER(10, 9), 2) AS size_in_gb,
-    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 9), 2) AS public_size_in_gb
+    ROUND(SUM(max_file_size) / POWER(10, 12), 2) AS size_in_tb,
+    ROUND(SUM(CASE WHEN is_public THEN max_file_size ELSE 0 END) / POWER(10, 12), 2) AS public_size_in_tb
 FROM
     unique_portal_files;
 
@@ -1778,26 +1778,6 @@ LEFT JOIN
 WHERE
     objectdownload_event.project_id = 51364943
     AND objectdownload_event.record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
-
-
--- [4.3] UKB downloads and egress cost, calendar year 2024
--- Same as the query above, for 2024-01-01 to 2024-12-31.
-SELECT
-    COUNT(DISTINCT objectdownload_event.user_id) AS number_of_unique_users,
-    SUM(file_latest.content_size) / POWER(10, 12) AS size_in_tb,
-    -- Lower-bound estimate: $0.05 per GiB
-    SUM(file_latest.content_size) / POWER(2, 30) * 0.05 AS lower_bound_egress_cost_usd,
-    -- Upper-bound estimate: $0.09 per GiB
-    SUM(file_latest.content_size) / POWER(2, 30) * 0.09 AS upper_bound_egress_cost_usd
-FROM
-    synapse_data_warehouse.synapse_event.objectdownload_event
-LEFT JOIN
-    synapse_data_warehouse.synapse.file_latest
-    ON objectdownload_event.file_handle_id = file_latest.id
-WHERE
-    objectdownload_event.project_id = 51364943
-    AND objectdownload_event.record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
-
 
 -- =============================================================================
 -- 5. Community as the engine of sustainability
