@@ -1779,26 +1779,6 @@ WHERE
     objectdownload_event.project_id = 51364943
     AND objectdownload_event.record_date BETWEEN DATE('2023-10-01') AND DATE('2023-11-30');
 
-
--- [4.3] UKB downloads and egress cost, calendar year 2024
--- Same as the query above, for 2024-01-01 to 2024-12-31.
-SELECT
-    COUNT(DISTINCT objectdownload_event.user_id) AS number_of_unique_users,
-    SUM(file_latest.content_size) / POWER(10, 12) AS size_in_tb,
-    -- Lower-bound estimate: $0.05 per GiB
-    SUM(file_latest.content_size) / POWER(2, 30) * 0.05 AS lower_bound_egress_cost_usd,
-    -- Upper-bound estimate: $0.09 per GiB
-    SUM(file_latest.content_size) / POWER(2, 30) * 0.09 AS upper_bound_egress_cost_usd
-FROM
-    synapse_data_warehouse.synapse_event.objectdownload_event
-LEFT JOIN
-    synapse_data_warehouse.synapse.file_latest
-    ON objectdownload_event.file_handle_id = file_latest.id
-WHERE
-    objectdownload_event.project_id = 51364943
-    AND objectdownload_event.record_date BETWEEN DATE('2024-01-01') AND DATE('2024-12-31');
-
-
 -- =============================================================================
 -- 5. Community as the engine of sustainability
 -- =============================================================================
