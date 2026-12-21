@@ -7,7 +7,7 @@ Supersedes 4.1-datacite-synapse-miner-stats.py. Three sources of citation eviden
     existing data) or Unclassified. Released monthly; each release is a fixed snapshot.
   * Europe PMC open-access text mining for bare synIDs (Synapse table syn66047076)
 
-Scope used for the paper: DOIs minted on or before DATE_ANCHOR (same anchor as synapse_usage.sql)
+Scope used for the paper: DOIs minted before DATE_ANCHOR (same anchor as synapse_usage.sql)
 whose Synapse object is still live and publicly readable. Liveness is checked anonymously
 against the Synapse REST API: 200 = live and public, 403 = exists but not public, 404 = deleted.
 
@@ -49,9 +49,10 @@ DATACITE_API = "https://api.datacite.org"
 DATACITE_CLIENT = "sagebio.synapse"  # owns prefix 10.7303
 SYNAPSE_API = "https://repo-prod.prod.sagebase.org/repo/v1"
 SYNAPSE_PREFIX = "10.7303/"
-# Same DATE_ANCHOR as synapse_usage.sql: only DOIs minted on or before this day are in scope
+# Same DATE_ANCHOR as synapse_usage.sql, and exclusive like it: only DOIs minted before this day
+# (UTC) are in scope
 DATE_ANCHOR = "2025-08-07"
-ANCHOR_END = f"{DATE_ANCHOR}T23:59:59Z"
+ANCHOR_START = f"{DATE_ANCHOR}T00:00:00Z"
 
 MDC_RELEASE = "202611"  # the release the paper cites
 MDC_BQ_PROJECT = "ds-make-data-count"
@@ -157,7 +158,7 @@ def get_synapse_dois():
                     "kind": kind,
                     "title": (titles[0].get("title") or "").replace("\n", " ").strip(),
                     "created": attributes.get("created"),
-                    "minted_by_anchor": attributes.get("created") <= ANCHOR_END,
+                    "minted_by_anchor": attributes.get("created") < ANCHOR_START,
                     "citation_count": attributes.get("citationCount") or 0,
                     "url": attributes.get("url"),
                 }
@@ -538,10 +539,10 @@ def main():
 
 def report(s):
     d, m, both = s["datacite"], s["mdc"], s["datacite_and_mdc"]
-    scope = f"minted on or before {s['date_anchor']}, object live and public"
+    scope = f"minted before {s['date_anchor']}, object live and public"
     print(f"\n==== DataCite (retrieved {s['retrieved']}) ====")
     print(f"Synapse DOIs, all time: {d['dois_all_time']:,}")
-    print(f"Minted on or before {s['date_anchor']}: {d['dois_minted_by_anchor']:,}")
+    print(f"Minted before {s['date_anchor']}: {d['dois_minted_by_anchor']:,}")
     for status, n in d["minted_by_anchor_by_status"].items():
         print(f"    {status}: {n:,}")
     print(f"Live and public: {d['live_public_dois']:,} DOIs for {d['live_public_objects']:,} objects")

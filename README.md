@@ -20,7 +20,7 @@ Most queries read the `synapse`, `synapse_event` and `synapse_aggregate` schemas
 
 ## `4.1-citations.py`
 
-Produces every citation number in section 4.1. It combines DataCite citations of Synapse DOIs, the Make Data Count / Digital Science open data citations release (`MDC_RELEASE`), and the Europe PMC bare-synID table (`syn66047076`). Counts are restricted to DOIs minted on or before `DATE_ANCHOR` (2025-08-07, the same date as `synapse_usage.sql`, although the SQL excludes the anchor day itself) whose Synapse object is still live and public.
+Produces every citation number in section 4.1. It combines DataCite citations of Synapse DOIs, the Make Data Count / Digital Science open data citations release (`MDC_RELEASE`), and the Europe PMC bare-synID table (`syn66047076`). Counts are restricted to DOIs minted before `DATE_ANCHOR` (2025-08-07, the same exclusive anchor as `synapse_usage.sql`, so the anchor day itself is not included) whose Synapse object is still live and public.
 
 ```
 pip install requests synapseclient google-cloud-bigquery pydata-google-auth
