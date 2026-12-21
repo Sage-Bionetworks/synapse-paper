@@ -1789,6 +1789,9 @@ WHERE
 -- members in the challenge's participant team. Test, demo and template
 -- projects are excluded, and a challenge is only kept if it is public or has
 -- more than 2 participants.
+-- This spreadsheet contains the list of challenges and their referenced papers
+-- which is used in the paper
+-- https://docs.google.com/spreadsheets/d/1c1AylDrdN8_LFDmbWOGv4sETtEwwko5S0GrIOlnrwr0/edit?gid=0#gid=0
 SELECT
     challenge.id AS challenge_id,
     node_latest.name AS project_name,
